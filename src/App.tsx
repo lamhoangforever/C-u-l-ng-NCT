@@ -4,9 +4,9 @@ import {
   ArrowLeft,
   Bell,
   CalendarClock,
-  Download,
   FolderPlus,
   Loader2,
+  RefreshCw,
   Square,
   Volume2,
   X,
@@ -28,7 +28,7 @@ import type {
   TournamentState,
   TournamentSummary,
 } from './types';
-import { api, isStaticPwaMode } from './lib/api';
+import { api } from './lib/api';
 import {
   createDefaultCategoryDrawConfig,
   DEFAULT_FINAL_FORMAT,
@@ -66,7 +66,6 @@ import {
   TournamentManagerModal,
   type CreateTournamentPayload,
 } from './components/TournamentManagerModal';
-import { OfflineIndicator } from './components/OfflineIndicator';
 import type { PosterScope } from './lib/posterRenderer';
 
 export default function App() {
@@ -99,6 +98,7 @@ export default function App() {
     editing: Athlete | null;
   }>({ open: false, editing: null });
   const [arrangingSchedule, setArrangingSchedule] = useState(false);
+  const [syncingNow, setSyncingNow] = useState(false);
 
   // Admin token held strictly in React state memory (never localStorage / sessionStorage)
   const [adminToken, setAdminToken] = useState<string | null>(null);
@@ -125,14 +125,53 @@ export default function App() {
 
   const audioSettingsRef = useRef(audioSettings);
   const activeTabRef = useRef(activeTab);
+  const lastSyncedUpdatedAtRef = useRef('');
+  const lastSyncedTournamentIdRef = useRef('');
+  const lastNotifIdRef = useRef<string | null>(null);
+  const syncInFlightRef = useRef(false);
   audioSettingsRef.current = audioSettings;
   activeTabRef.current = activeTab;
 
   useEffect(() => courtAnnouncer.subscribe(setAnnouncerSnap), []);
 
+  const handleIncomingNotification = useCallback((notif: NotificationItem) => {
+    if (!notif || !notif.id || notif.id === lastNotifIdRef.current) return;
+    lastNotifIdRef.current = notif.id;
+    setLiveBanner(notif);
+    if (activeTabRef.current !== 'notifications') {
+      setUnreadCount((c) => c + 1);
+    }
+    const cfg = audioSettingsRef.current;
+    if (cfg.enabled) {
+      const allowed =
+        (notif.type === 'draw_complete' && cfg.announceDraw) ||
+        (notif.type === 'match_finished' && cfg.announceResults) ||
+        ((notif.type === 'court_call' || notif.type === 'next_match') &&
+          cfg.announceCourtCalls);
+      if (allowed) {
+        courtAnnouncer.enqueue({
+          id: notif.id,
+          title: notif.title,
+          text: resolveNotificationSpeechText(notif),
+          type: notif.type,
+          voiceName: cfg.voiceName,
+          notificationId: notif.id,
+        });
+      } else {
+        void playCourtChime(notif.type);
+      }
+      sendBrowserNotification(notif.title, notif.message);
+    }
+  }, []);
+
   const applyStateUpdate = useCallback((raw: unknown): TournamentState | null => {
     const normalized = normalizeClientTournamentState(raw);
     if (!normalized) return null;
+    lastSyncedUpdatedAtRef.current = normalized.updatedAt;
+    lastSyncedTournamentIdRef.current = normalized.id;
+    if (lastNotifIdRef.current === null && normalized.notifications[0]?.id) {
+      lastNotifIdRef.current = normalized.notifications[0].id;
+    }
     setState(normalized);
     return normalized;
   }, []);
@@ -143,6 +182,47 @@ export default function App() {
     setViewingState(normalized);
     return normalized;
   }, []);
+
+  const syncFromServer = useCallback(
+    async (force = false) => {
+      if (syncInFlightRef.current) return;
+      syncInFlightRef.current = true;
+      if (force) setSyncingNow(true);
+      try {
+        const meta = await api.getSync();
+        const hasRemoteChange =
+          force ||
+          meta.updatedAt !== lastSyncedUpdatedAtRef.current ||
+          meta.activeTournamentId !== lastSyncedTournamentIdRef.current;
+
+        if (hasRemoteChange) {
+          const prevNotifId = lastNotifIdRef.current;
+          const [freshState, freshTournaments] = await Promise.all([
+            api.getState(),
+            api.getTournaments(),
+          ]);
+          const normalized = applyStateUpdate(freshState);
+          if (normalized) {
+            setActiveTournamentId(freshTournaments.activeTournamentId || normalized.id);
+            setViewingState((prev) => (prev && prev.id === normalized.id ? null : prev));
+            const newest = normalized.notifications[0];
+            if (newest && newest.id && newest.id !== prevNotifId && prevNotifId !== null) {
+              handleIncomingNotification(newest);
+            }
+          }
+          if (Array.isArray(freshTournaments.tournaments)) {
+            setTournaments(freshTournaments.tournaments);
+          }
+        }
+      } catch {
+        // Ignore transient background sync errors
+      } finally {
+        syncInFlightRef.current = false;
+        if (force) setSyncingNow(false);
+      }
+    },
+    [applyStateUpdate, handleIncomingNotification]
+  );
 
   const isAdmin = Boolean(adminToken && authStatus.authenticated);
   const displayedState = viewingState ?? state;
@@ -170,13 +250,30 @@ export default function App() {
   useEffect(() => {
     let active = true;
     let es: EventSource | null = null;
+    let pollTimer: number | null = null;
+
+    const startSyncPolling = () => {
+      if (pollTimer !== null || !active) return;
+      pollTimer = window.setInterval(() => {
+        if (!document.hidden) {
+          void syncFromServer(false);
+        }
+      }, 5000);
+    };
+
+    const handleVisibilityOrFocus = () => {
+      if (document.visibilityState === 'visible') {
+        void syncFromServer(false);
+      }
+    };
 
     async function init() {
       try {
-        const [initialState, tournamentsRes, status] = await Promise.all([
+        const [initialState, tournamentsRes, status, syncMeta] = await Promise.all([
           api.getState(),
           api.getTournaments(),
           api.getAuthStatus(null),
+          api.getSync().catch(() => null),
         ]);
         if (!active) return;
         const normalizedInitial = applyStateUpdate(initialState);
@@ -188,8 +285,14 @@ export default function App() {
         setAuthStatus(status);
         setLoadError(null);
 
-        // Open real-time SSE stream only when connected to a live Node/Express server
-        if (!isStaticPwaMode() && typeof EventSource !== 'undefined') {
+        window.addEventListener('focus', handleVisibilityOrFocus);
+        document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+
+        // Use SSE on live Node server, and lightweight /api/sync polling on Netlify Functions
+        const useSse =
+          syncMeta?.storageMode !== 'netlify-blobs' && typeof EventSource !== 'undefined';
+
+        if (useSse) {
           es = new EventSource('/api/events');
           es.addEventListener('state', (evt) => {
             try {
@@ -223,35 +326,18 @@ export default function App() {
           es.addEventListener('notification', (evt) => {
             try {
               const notif = JSON.parse((evt as MessageEvent).data) as NotificationItem;
-              setLiveBanner(notif);
-              if (activeTabRef.current !== 'notifications') {
-                setUnreadCount((c) => c + 1);
-              }
-              const cfg = audioSettingsRef.current;
-              if (cfg.enabled) {
-                const allowed =
-                  (notif.type === 'draw_complete' && cfg.announceDraw) ||
-                  (notif.type === 'match_finished' && cfg.announceResults) ||
-                  ((notif.type === 'court_call' || notif.type === 'next_match') &&
-                    cfg.announceCourtCalls);
-                if (allowed) {
-                  courtAnnouncer.enqueue({
-                    id: notif.id,
-                    title: notif.title,
-                    text: resolveNotificationSpeechText(notif),
-                    type: notif.type,
-                    voiceName: cfg.voiceName,
-                    notificationId: notif.id,
-                  });
-                } else {
-                  void playCourtChime(notif.type);
-                }
-                sendBrowserNotification(notif.title, notif.message);
-              }
+              handleIncomingNotification(notif);
             } catch {
               // Ignore malformed notification
             }
           });
+
+          es.onerror = () => {
+            // Seamlessly fall back to /api/sync polling if SSE stream cannot stay open
+            startSyncPolling();
+          };
+        } else {
+          startSyncPolling();
         }
       } catch (err) {
         if (!active) return;
@@ -265,8 +351,13 @@ export default function App() {
     return () => {
       active = false;
       es?.close();
+      if (pollTimer !== null) {
+        window.clearInterval(pollTimer);
+      }
+      window.removeEventListener('focus', handleVisibilityOrFocus);
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
     };
-  }, [applyStateUpdate]);
+  }, [applyStateUpdate, handleIncomingNotification, syncFromServer]);
 
   useEffect(() => {
     if (!liveBanner) return;
@@ -844,16 +935,17 @@ export default function App() {
                       <FolderPlus className="w-3.5 h-3.5" />
                       <span>Tạo giải mới</span>
                     </button>
-                    {!isStaticPwaMode() && (
-                      <a
-                        href="/api/export/pwa-netlify-zip"
-                        download="cau-long-nct-pwa-netlify.zip"
-                        className="h-8 px-3 rounded-lg bg-emerald-900 border border-emerald-700 hover:bg-emerald-800 text-emerald-100 font-semibold flex items-center gap-1.5 whitespace-nowrap transition-colors"
-                      >
-                        <Download className="w-3.5 h-3.5 text-emerald-300" />
-                        <span>Tải gói PWA (Netlify)</span>
-                      </a>
-                    )}
+                    <button
+                      type="button"
+                      disabled={syncingNow}
+                      onClick={() => void syncFromServer(true)}
+                      className="h-8 px-3 rounded-lg bg-emerald-900 border border-emerald-700 hover:bg-emerald-800 text-emerald-100 font-semibold flex items-center gap-1.5 whitespace-nowrap transition-colors disabled:opacity-60"
+                    >
+                      <RefreshCw
+                        className={`w-3.5 h-3.5 text-emerald-300 ${syncingNow ? 'animate-spin' : ''}`}
+                      />
+                      <span>{syncingNow ? 'Đang đồng bộ...' : 'Đồng bộ dữ liệu'}</span>
+                    </button>
                   </div>
                 </div>
                 <div className="flex flex-wrap items-center gap-2.5">
@@ -1177,8 +1269,6 @@ export default function App() {
         onClose={() => setAdminModalOpen(false)}
         onAuthenticated={handleAuthenticated}
       />
-
-      <OfflineIndicator />
     </div>
   );
 }

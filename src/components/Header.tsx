@@ -1,5 +1,4 @@
 import { Bell, LayoutGrid, Lock, LogOut, ShieldCheck, Trophy, Users } from 'lucide-react';
-import { PWAInstallButton } from './PWAInstallButton';
 
 export type NavTab = 'matches' | 'groups' | 'athletes' | 'notifications';
 
@@ -85,9 +84,8 @@ export function Header({
           })}
         </nav>
 
-        {/* Zone 3: Install PWA + Admin action */}
-        <div className="shrink-0 flex items-center gap-2">
-          <PWAInstallButton />
+        {/* Zone 3: 1 primary action */}
+        <div className="shrink-0 flex items-center">
           {isAdmin ? (
             <button
               type="button"

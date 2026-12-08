@@ -1,11 +1,17 @@
 import 'dotenv/config';
 import crypto from 'node:crypto';
-import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
-import { createServer as createViteServer } from 'vite';
 import { GoogleGenAI } from '@google/genai';
+import {
+  createAutoPersistence,
+  type LegacyPersistedFile,
+  type PersistedFile,
+  type StoredAdminCredential,
+  type StorePersistence,
+} from './server/persistence.ts';
 import type {
   Athlete,
   AudioVoiceName,
@@ -132,25 +138,6 @@ function setCachedTts(key: string, base64Wav: string): void {
   ttsCache.set(key, base64Wav);
 }
 
-interface StoredAdminCredential {
-  salt: string;
-  hash: string;
-  createdAt: string;
-}
-
-interface PersistedFile {
-  activeTournamentId: string;
-  tournaments: TournamentState[];
-  adminCredential: StoredAdminCredential | null;
-}
-
-interface LegacyPersistedFile {
-  state?: TournamentState;
-  activeTournamentId?: string;
-  tournaments?: TournamentState[];
-  adminCredential?: StoredAdminCredential | null;
-}
-
 function resolveServerPort(): number {
   const portFlagIdx = process.argv.indexOf('--port');
   if (portFlagIdx !== -1 && process.argv[portFlagIdx + 1]) {
@@ -168,17 +155,29 @@ function resolveServerPort(): number {
 }
 
 const PORT = resolveServerPort();
-const DATA_DIR = path.resolve(process.cwd(), 'data');
-const DATA_FILE = path.join(DATA_DIR, 'tournament-store.json');
-
-// Session signing key (env or ephemeral per-process 256-bit key)
-const SESSION_SECRET =
+const TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
+const ENV_SESSION_SECRET =
   process.env.SESSION_SECRET && process.env.SESSION_SECRET.trim().length >= 16
     ? process.env.SESSION_SECRET.trim()
-    : crypto.randomBytes(32).toString('hex');
+    : null;
 
-const TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
-const revokedTokenIds = new Set<string>();
+function createDefaultPersistedFile(): PersistedFile {
+  const seed = createSeedTournamentState();
+  return {
+    activeTournamentId: seed.id,
+    tournaments: [seed],
+    adminCredential: null,
+    sessionSecret: ENV_SESSION_SECRET ? undefined : crypto.randomBytes(32).toString('hex'),
+  };
+}
+
+function asyncHandler(
+  fn: (req: Request, res: Response, next: NextFunction) => Promise<void> | void
+) {
+  return (req: Request, res: Response, next: NextFunction): void => {
+    Promise.resolve(fn(req, res, next)).catch(next);
+  };
+}
 
 function normalizeState(raw: TournamentState): TournamentState {
   const startDate = isValidDateString(raw.startDate) ? raw.startDate : getDefaultStartDate();
@@ -294,163 +293,67 @@ function normalizeState(raw: TournamentState): TournamentState {
   };
 }
 
-function loadStore(): PersistedFile {
-  try {
-    if (fs.existsSync(DATA_FILE)) {
-      const raw = fs.readFileSync(DATA_FILE, 'utf8');
-      const parsed = JSON.parse(raw) as LegacyPersistedFile;
-      if (parsed && Array.isArray(parsed.tournaments) && parsed.tournaments.length > 0) {
-        const seenIds = new Set<string>();
-        const normalizedList = parsed.tournaments
-          .filter((item): item is TournamentState => Boolean(item && Array.isArray(item.athletes)))
-          .map((item) => {
-            const norm = normalizeState(item);
-            if (seenIds.has(norm.id)) {
-              norm.id = `trn_${crypto.randomBytes(4).toString('hex')}`;
-            }
-            seenIds.add(norm.id);
-            return norm;
-          });
-        if (normalizedList.length > 0) {
-          const activeId =
-            typeof parsed.activeTournamentId === 'string' &&
-            normalizedList.some((t) => t.id === parsed.activeTournamentId)
-              ? parsed.activeTournamentId
-              : normalizedList[0].id;
-          return {
-            activeTournamentId: activeId,
-            tournaments: normalizedList,
-            adminCredential: parsed.adminCredential ?? null,
-          };
-        }
-      }
-      // Backward-compatible migration from legacy single-tournament store
-      if (parsed && parsed.state && Array.isArray(parsed.state.athletes)) {
-        const migrated = normalizeState(parsed.state);
-        const migratedStore: PersistedFile = {
-          activeTournamentId: migrated.id,
-          tournaments: [migrated],
-          adminCredential: parsed.adminCredential ?? null,
-        };
-        saveStore(migratedStore);
-        return migratedStore;
-      }
-    }
-  } catch (err) {
-    console.error('Could not load tournament store, initializing fresh seed:', err);
-  }
-  const seed = createSeedTournamentState();
-  const initial: PersistedFile = {
-    activeTournamentId: seed.id,
-    tournaments: [seed],
-    adminCredential: null,
-  };
-  saveStore(initial);
-  return initial;
-}
-
-function saveStore(data: PersistedFile): void {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-  const payload: PersistedFile = {
-    activeTournamentId: data.activeTournamentId,
-    tournaments: data.tournaments,
-    adminCredential: data.adminCredential,
-  };
-  const tempPath = `${DATA_FILE}.tmp`;
-  fs.writeFileSync(tempPath, JSON.stringify(payload, null, 2), 'utf8');
-  fs.renameSync(tempPath, DATA_FILE);
-}
-
-const rawStore = loadStore();
-
-const store = {
-  get activeTournamentId(): string {
-    return rawStore.activeTournamentId;
-  },
-  set activeTournamentId(id: string) {
-    rawStore.activeTournamentId = id;
-  },
-  get tournaments(): TournamentState[] {
-    return rawStore.tournaments;
-  },
-  set tournaments(list: TournamentState[]) {
-    rawStore.tournaments = list;
-  },
-  get adminCredential(): StoredAdminCredential | null {
-    return rawStore.adminCredential;
-  },
-  set adminCredential(cred: StoredAdminCredential | null) {
-    rawStore.adminCredential = cred;
-  },
-  get state(): TournamentState {
-    const active = rawStore.tournaments.find((t) => t.id === rawStore.activeTournamentId);
-    if (active) return active;
-    if (rawStore.tournaments.length === 0) {
-      const seed = createSeedTournamentState();
-      rawStore.tournaments = [seed];
-      rawStore.activeTournamentId = seed.id;
-      return seed;
-    }
-    rawStore.activeTournamentId = rawStore.tournaments[0].id;
-    return rawStore.tournaments[0];
-  },
-  set state(next: TournamentState) {
-    const normalized = normalizeState(next);
-    const idx = rawStore.tournaments.findIndex((t) => t.id === rawStore.activeTournamentId);
-    if (idx >= 0) {
-      rawStore.tournaments[idx] = normalized;
-    } else {
-      rawStore.tournaments.unshift(normalized);
-    }
-    rawStore.activeTournamentId = normalized.id;
-  },
-};
-
-function getTournamentsPayload(): {
-  activeTournamentId: string;
-  tournaments: TournamentSummary[];
+function hydratePersistedStore(parsed: LegacyPersistedFile | null): {
+  file: PersistedFile;
+  needsSave: boolean;
 } {
-  const activeId = store.activeTournamentId;
-  const summaries = store.tournaments
-    .map((t) => buildTournamentSummary(t))
-    .sort((a, b) => {
-      if (a.id === activeId) return -1;
-      if (b.id === activeId) return 1;
-      return b.createdAt.localeCompare(a.createdAt);
-    });
-  return {
-    activeTournamentId: activeId,
-    tournaments: summaries,
-  };
-}
+  const existingSecret =
+    typeof parsed?.sessionSecret === 'string' && parsed.sessionSecret.trim().length >= 32
+      ? parsed.sessionSecret.trim()
+      : undefined;
+  const resolvedSecret = ENV_SESSION_SECRET
+    ? existingSecret
+    : existingSecret ?? crypto.randomBytes(32).toString('hex');
+  const secretWasGenerated = !ENV_SESSION_SECRET && !existingSecret;
 
-// SSE clients for real-time updates across players' phones
-const sseClients = new Set<Response>();
-
-function broadcastState(
-  eventType: 'state' | 'notification' | 'tournaments',
-  payload: unknown
-): void {
-  const frame = `event: ${eventType}\ndata: ${JSON.stringify(payload)}\n\n`;
-  for (const client of sseClients) {
-    try {
-      client.write(frame);
-    } catch {
-      sseClients.delete(client);
+  if (parsed && Array.isArray(parsed.tournaments) && parsed.tournaments.length > 0) {
+    const seenIds = new Set<string>();
+    const normalizedList = parsed.tournaments
+      .filter((item): item is TournamentState => Boolean(item && Array.isArray(item.athletes)))
+      .map((item) => {
+        const norm = normalizeState(item);
+        if (seenIds.has(norm.id)) {
+          norm.id = `trn_${crypto.randomBytes(4).toString('hex')}`;
+        }
+        seenIds.add(norm.id);
+        return norm;
+      });
+    if (normalizedList.length > 0) {
+      const activeId =
+        typeof parsed.activeTournamentId === 'string' &&
+        normalizedList.some((t) => t.id === parsed.activeTournamentId)
+          ? parsed.activeTournamentId
+          : normalizedList[0].id;
+      return {
+        file: {
+          activeTournamentId: activeId,
+          tournaments: normalizedList,
+          adminCredential: parsed.adminCredential ?? null,
+          sessionSecret: resolvedSecret,
+        },
+        needsSave: secretWasGenerated,
+      };
     }
   }
-}
 
-function pushNotification(notif: NotificationItem): void {
-  store.state.notifications = [notif, ...store.state.notifications].slice(0, 60);
-  broadcastState('notification', notif);
-}
+  // Backward-compatible migration from legacy single-tournament store
+  if (parsed && parsed.state && Array.isArray(parsed.state.athletes)) {
+    const migrated = normalizeState(parsed.state);
+    return {
+      file: {
+        activeTournamentId: migrated.id,
+        tournaments: [migrated],
+        adminCredential: parsed.adminCredential ?? null,
+        sessionSecret: resolvedSecret,
+      },
+      needsSave: true,
+    };
+  }
 
-function persistAndBroadcast(): void {
-  store.state.updatedAt = new Date().toISOString();
-  saveStore(store);
-  broadcastState('state', store.state);
-  broadcastState('tournaments', getTournamentsPayload());
+  return {
+    file: createDefaultPersistedFile(),
+    needsSave: true,
+  };
 }
 
 // --- Password & Token Security Helpers ---
@@ -472,86 +375,7 @@ function timingSafeCompareText(a: string, b: string): boolean {
   return crypto.timingSafeEqual(hashA, hashB);
 }
 
-function verifyAdminPassword(candidate: string): boolean {
-  const envPass = getEnvAdminPasscode();
-  if (envPass) {
-    return timingSafeCompareText(candidate, envPass);
-  }
-  if (!store.adminCredential) {
-    return false;
-  }
-  const { hash } = hashPassword(candidate, store.adminCredential.salt);
-  const expectedBuf = Buffer.from(store.adminCredential.hash, 'hex');
-  const actualBuf = Buffer.from(hash, 'hex');
-  if (expectedBuf.length !== actualBuf.length) return false;
-  return crypto.timingSafeEqual(expectedBuf, actualBuf);
-}
-
-function signSessionToken(payload: Record<string, unknown>): string {
-  const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
-  const sig = crypto
-    .createHmac('sha256', SESSION_SECRET)
-    .update(encoded)
-    .digest('base64url');
-  return `${encoded}.${sig}`;
-}
-
-function issueAdminToken(): string {
-  return signSessionToken({
-    jti: crypto.randomBytes(16).toString('hex'),
-    role: 'admin',
-    iat: Date.now(),
-    exp: Date.now() + TOKEN_TTL_MS,
-  });
-}
-
-function verifyBearerToken(authHeader: string | undefined): { valid: boolean; jti?: string } {
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    return { valid: false };
-  }
-  const token = authHeader.slice(7).trim();
-  const dotIdx = token.indexOf('.');
-  if (dotIdx <= 0) return { valid: false };
-
-  const encoded = token.slice(0, dotIdx);
-  const sig = token.slice(dotIdx + 1);
-  const expectedSig = crypto
-    .createHmac('sha256', SESSION_SECRET)
-    .update(encoded)
-    .digest('base64url');
-
-  const sigBuf = Buffer.from(sig, 'utf8');
-  const expBuf = Buffer.from(expectedSig, 'utf8');
-  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
-    return { valid: false };
-  }
-
-  try {
-    const payload = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as {
-      jti?: string;
-      role?: string;
-      exp?: number;
-    };
-    if (payload.role !== 'admin' || typeof payload.exp !== 'number' || Date.now() > payload.exp) {
-      return { valid: false };
-    }
-    if (!payload.jti || revokedTokenIds.has(payload.jti)) {
-      return { valid: false };
-    }
-    return { valid: true, jti: payload.jti };
-  } catch {
-    return { valid: false };
-  }
-}
-
-function requireAdmin(req: Request, res: Response, next: NextFunction): void {
-  const check = verifyBearerToken(req.headers.authorization);
-  if (!check.valid) {
-    res.status(401).json({ error: 'Chỉ quản trị viên mới có quyền thực hiện thao tác này.' });
-    return;
-  }
-  next();
-}
+// (Auth token verification & store-scoped helpers are initialized inside createApiApp)
 
 // --- Input Validation Helpers ---
 
@@ -672,11 +496,270 @@ function formatSetScoresText(sets: SetScore[]): string {
     .join(', ');
 }
 
-// --- Express App Setup ---
+// --- Express API App Factory (Shared by Node Server & Netlify Functions) ---
 
-async function startServer(): Promise<void> {
+export interface ApiAppInstance {
+  app: express.Express;
+  closeSseClients: () => void;
+}
+
+export function createApiApp(
+  persistence: StorePersistence = createAutoPersistence()
+): express.Express {
+  return createApiAppWithLifecycle(persistence).app;
+}
+
+function createApiAppWithLifecycle(
+  persistence: StorePersistence = createAutoPersistence()
+): ApiAppInstance {
   const app = express();
+  const sseClients = new Set<Response>();
+  const revokedTokenIds = new Set<string>();
+
+  let rawStore: PersistedFile = createDefaultPersistedFile();
+  let storeLoaded = false;
+
+  async function saveStore(data: PersistedFile): Promise<void> {
+    await persistence.save(data);
+  }
+
+  async function ensureStoreLoaded(forceReload = false): Promise<void> {
+    if (!forceReload && storeLoaded) return;
+    try {
+      const parsed = await persistence.load();
+      const { file, needsSave } = hydratePersistedStore(parsed);
+      rawStore = file;
+      storeLoaded = true;
+      if (needsSave) {
+        await saveStore(rawStore);
+      }
+    } catch (err) {
+      console.error('Could not load tournament store from persistence:', err);
+      if (!storeLoaded) {
+        rawStore = createDefaultPersistedFile();
+        storeLoaded = true;
+      }
+    }
+  }
+
+  const store = {
+    get activeTournamentId(): string {
+      return rawStore.activeTournamentId;
+    },
+    set activeTournamentId(id: string) {
+      rawStore.activeTournamentId = id;
+    },
+    get tournaments(): TournamentState[] {
+      return rawStore.tournaments;
+    },
+    set tournaments(list: TournamentState[]) {
+      rawStore.tournaments = list;
+    },
+    get adminCredential(): StoredAdminCredential | null {
+      return rawStore.adminCredential;
+    },
+    set adminCredential(cred: StoredAdminCredential | null) {
+      rawStore.adminCredential = cred;
+    },
+    get sessionSecret(): string | undefined {
+      return rawStore.sessionSecret;
+    },
+    set sessionSecret(secret: string | undefined) {
+      rawStore.sessionSecret = secret;
+    },
+    get state(): TournamentState {
+      const active = rawStore.tournaments.find((t) => t.id === rawStore.activeTournamentId);
+      if (active) return active;
+      if (rawStore.tournaments.length === 0) {
+        const seed = createSeedTournamentState();
+        rawStore.tournaments = [seed];
+        rawStore.activeTournamentId = seed.id;
+        return seed;
+      }
+      rawStore.activeTournamentId = rawStore.tournaments[0].id;
+      return rawStore.tournaments[0];
+    },
+    set state(next: TournamentState) {
+      const normalized = normalizeState(next);
+      const idx = rawStore.tournaments.findIndex((t) => t.id === rawStore.activeTournamentId);
+      if (idx >= 0) {
+        rawStore.tournaments[idx] = normalized;
+      } else {
+        rawStore.tournaments.unshift(normalized);
+      }
+      rawStore.activeTournamentId = normalized.id;
+    },
+  };
+
+  function getSessionSecret(): string {
+    if (ENV_SESSION_SECRET) return ENV_SESSION_SECRET;
+    if (!rawStore.sessionSecret || rawStore.sessionSecret.length < 32) {
+      rawStore.sessionSecret = crypto.randomBytes(32).toString('hex');
+    }
+    return rawStore.sessionSecret;
+  }
+
+  function verifyAdminPassword(candidate: string): boolean {
+    const envPass = getEnvAdminPasscode();
+    if (envPass) {
+      return timingSafeCompareText(candidate, envPass);
+    }
+    if (!store.adminCredential) {
+      return false;
+    }
+    const { hash } = hashPassword(candidate, store.adminCredential.salt);
+    const expectedBuf = Buffer.from(store.adminCredential.hash, 'hex');
+    const actualBuf = Buffer.from(hash, 'hex');
+    if (expectedBuf.length !== actualBuf.length) return false;
+    return crypto.timingSafeEqual(expectedBuf, actualBuf);
+  }
+
+  function signSessionToken(payload: Record<string, unknown>): string {
+    const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+    const sig = crypto
+      .createHmac('sha256', getSessionSecret())
+      .update(encoded)
+      .digest('base64url');
+    return `${encoded}.${sig}`;
+  }
+
+  function issueAdminToken(): string {
+    return signSessionToken({
+      jti: crypto.randomBytes(16).toString('hex'),
+      role: 'admin',
+      iat: Date.now(),
+      exp: Date.now() + TOKEN_TTL_MS,
+    });
+  }
+
+  function verifyBearerToken(authHeader: string | undefined): { valid: boolean; jti?: string } {
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+      return { valid: false };
+    }
+    const token = authHeader.slice(7).trim();
+    const dotIdx = token.indexOf('.');
+    if (dotIdx <= 0) return { valid: false };
+
+    const encoded = token.slice(0, dotIdx);
+    const sig = token.slice(dotIdx + 1);
+    const expectedSig = crypto
+      .createHmac('sha256', getSessionSecret())
+      .update(encoded)
+      .digest('base64url');
+
+    const sigBuf = Buffer.from(sig, 'utf8');
+    const expBuf = Buffer.from(expectedSig, 'utf8');
+    if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+      return { valid: false };
+    }
+
+    try {
+      const payload = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as {
+        jti?: string;
+        role?: string;
+        exp?: number;
+      };
+      if (payload.role !== 'admin' || typeof payload.exp !== 'number' || Date.now() > payload.exp) {
+        return { valid: false };
+      }
+      if (!payload.jti || revokedTokenIds.has(payload.jti)) {
+        return { valid: false };
+      }
+      return { valid: true, jti: payload.jti };
+    } catch {
+      return { valid: false };
+    }
+  }
+
+  function requireAdmin(req: Request, res: Response, next: NextFunction): void {
+    const check = verifyBearerToken(req.headers.authorization);
+    if (!check.valid) {
+      res.status(401).json({ error: 'Chỉ quản trị viên mới có quyền thực hiện thao tác này.' });
+      return;
+    }
+    next();
+  }
+
+  function getTournamentsPayload(): {
+    activeTournamentId: string;
+    tournaments: TournamentSummary[];
+  } {
+    const activeId = store.activeTournamentId;
+    const summaries = store.tournaments
+      .map((t) => buildTournamentSummary(t))
+      .sort((a, b) => {
+        if (a.id === activeId) return -1;
+        if (b.id === activeId) return 1;
+        return b.createdAt.localeCompare(a.createdAt);
+      });
+    return {
+      activeTournamentId: activeId,
+      tournaments: summaries,
+    };
+  }
+
+  function broadcastState(
+    eventType: 'state' | 'notification' | 'tournaments',
+    payload: unknown
+  ): void {
+    if (sseClients.size === 0) return;
+    const frame = `event: ${eventType}\ndata: ${JSON.stringify(payload)}\n\n`;
+    for (const client of sseClients) {
+      try {
+        client.write(frame);
+      } catch {
+        sseClients.delete(client);
+      }
+    }
+  }
+
+  function pushNotification(notif: NotificationItem): void {
+    store.state.notifications = [notif, ...store.state.notifications].slice(0, 60);
+    broadcastState('notification', notif);
+  }
+
+  async function persistAndBroadcast(): Promise<void> {
+    store.state.updatedAt = new Date().toISOString();
+    await saveStore(rawStore);
+    broadcastState('state', store.state);
+    broadcastState('tournaments', getTournamentsPayload());
+  }
+
+  // Normalize Netlify Functions redirect paths (/.netlify/functions/api/* -> /api/*)
+  app.use((req, _res, next) => {
+    if (req.url.startsWith('/.netlify/functions/api')) {
+      const stripped = req.url.slice('/.netlify/functions/api'.length);
+      req.url = stripped.startsWith('/api')
+        ? stripped
+        : `/api${stripped.startsWith('/') ? stripped : `/${stripped}`}`;
+    }
+    next();
+  });
+
   app.use(express.json({ limit: '256kb' }));
+
+  // Prevent CDN/browser caching on API endpoints and hydrate latest store state
+  app.use(
+    '/api',
+    asyncHandler(async (_req, res, next) => {
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+      res.setHeader('Pragma', 'no-cache');
+      res.setHeader('Expires', '0');
+      await ensureStoreLoaded(persistence.reloadPerRequest);
+      next();
+    })
+  );
+
+  // Lightweight sync metadata endpoint for cross-device live sync on Netlify
+  app.get('/api/sync', (_req, res) => {
+    res.json({
+      updatedAt: store.state.updatedAt,
+      activeTournamentId: store.activeTournamentId,
+      tournamentsCount: store.tournaments.length,
+      latestNotificationId: store.state.notifications[0]?.id ?? null,
+      storageMode: persistence.mode,
+    });
+  });
 
   // Auth status (Admin vs Viewer)
   app.get('/api/auth/status', (req, res) => {
@@ -690,26 +773,30 @@ async function startServer(): Promise<void> {
   });
 
   // First-run one-time admin password setup
-  app.post('/api/auth/setup', (req, res) => {
-    if (getEnvAdminPasscode() || store.adminCredential) {
-      res.status(409).json({ error: 'Mật khẩu quản trị viên đã được thiết lập.' });
-      return;
-    }
-    const password = typeof req.body?.password === 'string' ? req.body.password.trim() : '';
-    if (password.length < 4 || password.length > 128) {
-      res.status(400).json({ error: 'Mật khẩu quản trị viên cần tối thiểu 4 ký tự.' });
-      return;
-    }
-    const hashed = hashPassword(password);
-    store.adminCredential = {
-      salt: hashed.salt,
-      hash: hashed.hash,
-      createdAt: new Date().toISOString(),
-    };
-    saveStore(store);
-    const token = issueAdminToken();
-    res.status(201).json({ token });
-  });
+  app.post(
+    '/api/auth/setup',
+    asyncHandler(async (req, res) => {
+      if (getEnvAdminPasscode() || store.adminCredential) {
+        res.status(409).json({ error: 'Mật khẩu quản trị viên đã được thiết lập.' });
+        return;
+      }
+      const password = typeof req.body?.password === 'string' ? req.body.password.trim() : '';
+      if (password.length < 4 || password.length > 128) {
+        res.status(400).json({ error: 'Mật khẩu quản trị viên cần tối thiểu 4 ký tự.' });
+        return;
+      }
+      const hashed = hashPassword(password);
+      store.adminCredential = {
+        salt: hashed.salt,
+        hash: hashed.hash,
+        createdAt: new Date().toISOString(),
+      };
+      getSessionSecret();
+      await saveStore(rawStore);
+      const token = issueAdminToken();
+      res.status(201).json({ token });
+    })
+  );
 
   // Admin login
   app.post('/api/auth/login', (req, res) => {
@@ -730,7 +817,7 @@ async function startServer(): Promise<void> {
     res.json({ token });
   });
 
-  // Logout (revokes both member and admin tokens)
+  // Logout
   app.post('/api/auth/logout', (req, res) => {
     const check = verifyBearerToken(req.headers.authorization);
     if (check.valid && check.jti) {
@@ -761,7 +848,10 @@ async function startServer(): Promise<void> {
   });
 
   // Create a new tournament reusing/customizing athletes from an existing tournament (Admin only)
-  app.post('/api/tournaments', requireAdmin, (req, res) => {
+  app.post(
+    '/api/tournaments',
+    requireAdmin,
+    asyncHandler(async (req, res) => {
     const body = (req.body ?? {}) as Record<string, unknown>;
     const rawName = typeof body.tournamentName === 'string' ? body.tournamentName.trim() : '';
     if (rawName.length < 2 || rawName.length > 80) {
@@ -906,7 +996,7 @@ async function startServer(): Promise<void> {
 
     store.tournaments.unshift(newTournament);
     store.activeTournamentId = newTournament.id;
-    saveStore(store);
+    await saveStore(rawStore);
     broadcastState('state', store.state);
     broadcastState('tournaments', getTournamentsPayload());
 
@@ -914,10 +1004,14 @@ async function startServer(): Promise<void> {
       state: newTournament,
       ...getTournamentsPayload(),
     });
-  });
+    })
+  );
 
   // Switch active tournament (Admin only)
-  app.post('/api/tournaments/:id/activate', requireAdmin, (req, res) => {
+  app.post(
+    '/api/tournaments/:id/activate',
+    requireAdmin,
+    asyncHandler(async (req, res) => {
     const id = typeof req.params.id === 'string' ? req.params.id.trim() : '';
     const target = store.tournaments.find((t) => t.id === id);
     if (!target) {
@@ -925,85 +1019,102 @@ async function startServer(): Promise<void> {
       return;
     }
     store.activeTournamentId = target.id;
-    saveStore(store);
+    await saveStore(rawStore);
     broadcastState('state', store.state);
     broadcastState('tournaments', getTournamentsPayload());
     res.json({
       state: store.state,
       ...getTournamentsPayload(),
     });
-  });
+    })
+  );
 
   // Mark a tournament as completed / archived (Admin only)
-  app.post('/api/tournaments/:id/complete', requireAdmin, (req, res) => {
-    const id = typeof req.params.id === 'string' ? req.params.id.trim() : '';
-    const target = store.tournaments.find((t) => t.id === id);
-    if (!target) {
-      res.status(404).json({ error: 'Không tìm thấy giải đấu.' });
-      return;
-    }
-    const now = new Date().toISOString();
-    target.status = 'completed';
-    target.completedAt = now;
-    target.updatedAt = now;
-    saveStore(store);
-    broadcastState('state', store.state);
-    broadcastState('tournaments', getTournamentsPayload());
-    res.json({
-      state: target,
-      activeState: store.state,
-      ...getTournamentsPayload(),
-    });
-  });
+  app.post(
+    '/api/tournaments/:id/complete',
+    requireAdmin,
+    asyncHandler(async (req, res) => {
+      const id = typeof req.params.id === 'string' ? req.params.id.trim() : '';
+      const target = store.tournaments.find((t) => t.id === id);
+      if (!target) {
+        res.status(404).json({ error: 'Không tìm thấy giải đấu.' });
+        return;
+      }
+      const now = new Date().toISOString();
+      target.status = 'completed';
+      target.completedAt = now;
+      target.updatedAt = now;
+      await saveStore(rawStore);
+      broadcastState('state', store.state);
+      broadcastState('tournaments', getTournamentsPayload());
+      res.json({
+        state: target,
+        activeState: store.state,
+        ...getTournamentsPayload(),
+      });
+    })
+  );
 
   // Reopen a completed tournament (Admin only)
-  app.post('/api/tournaments/:id/reopen', requireAdmin, (req, res) => {
-    const id = typeof req.params.id === 'string' ? req.params.id.trim() : '';
-    const target = store.tournaments.find((t) => t.id === id);
-    if (!target) {
-      res.status(404).json({ error: 'Không tìm thấy giải đấu.' });
-      return;
-    }
-    target.status = 'active';
-    target.completedAt = undefined;
-    target.updatedAt = new Date().toISOString();
-    saveStore(store);
-    broadcastState('state', store.state);
-    broadcastState('tournaments', getTournamentsPayload());
-    res.json({
-      state: target,
-      activeState: store.state,
-      ...getTournamentsPayload(),
-    });
-  });
+  app.post(
+    '/api/tournaments/:id/reopen',
+    requireAdmin,
+    asyncHandler(async (req, res) => {
+      const id = typeof req.params.id === 'string' ? req.params.id.trim() : '';
+      const target = store.tournaments.find((t) => t.id === id);
+      if (!target) {
+        res.status(404).json({ error: 'Không tìm thấy giải đấu.' });
+        return;
+      }
+      target.status = 'active';
+      target.completedAt = undefined;
+      target.updatedAt = new Date().toISOString();
+      await saveStore(rawStore);
+      broadcastState('state', store.state);
+      broadcastState('tournaments', getTournamentsPayload());
+      res.json({
+        state: target,
+        activeState: store.state,
+        ...getTournamentsPayload(),
+      });
+    })
+  );
 
   // Delete an archived tournament (Admin only; keeps at least 1 tournament)
-  app.delete('/api/tournaments/:id', requireAdmin, (req, res) => {
-    const id = typeof req.params.id === 'string' ? req.params.id.trim() : '';
-    const idx = store.tournaments.findIndex((t) => t.id === id);
-    if (idx === -1) {
-      res.status(404).json({ error: 'Không tìm thấy giải đấu cần xóa.' });
-      return;
-    }
-    if (store.tournaments.length <= 1) {
-      res.status(400).json({ error: 'Cần giữ lại ít nhất 1 giải đấu trong hệ thống.' });
-      return;
-    }
-    store.tournaments.splice(idx, 1);
-    if (store.activeTournamentId === id) {
-      store.activeTournamentId = store.tournaments[0].id;
-    }
-    saveStore(store);
-    broadcastState('state', store.state);
-    broadcastState('tournaments', getTournamentsPayload());
-    res.json({
-      state: store.state,
-      ...getTournamentsPayload(),
-    });
-  });
+  app.delete(
+    '/api/tournaments/:id',
+    requireAdmin,
+    asyncHandler(async (req, res) => {
+      const id = typeof req.params.id === 'string' ? req.params.id.trim() : '';
+      const idx = store.tournaments.findIndex((t) => t.id === id);
+      if (idx === -1) {
+        res.status(404).json({ error: 'Không tìm thấy giải đấu cần xóa.' });
+        return;
+      }
+      if (store.tournaments.length <= 1) {
+        res.status(400).json({ error: 'Cần giữ lại ít nhất 1 giải đấu trong hệ thống.' });
+        return;
+      }
+      store.tournaments.splice(idx, 1);
+      if (store.activeTournamentId === id) {
+        store.activeTournamentId = store.tournaments[0].id;
+      }
+      await saveStore(rawStore);
+      broadcastState('state', store.state);
+      broadcastState('tournaments', getTournamentsPayload());
+      res.json({
+        state: store.state,
+        ...getTournamentsPayload(),
+      });
+    })
+  );
 
-  // Public real-time Server-Sent Events stream
+  // Public real-time Server-Sent Events stream (Node server mode; serverless uses /api/sync)
   app.get('/api/events', (req, res) => {
+    if (persistence.reloadPerRequest) {
+      res.status(204).end();
+      return;
+    }
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
@@ -1137,7 +1248,10 @@ async function startServer(): Promise<void> {
 
   // --- Single-Athlete Random Draw Route (Admin taps an athlete's name to draw A×D or B×C partner) ---
 
-  app.post('/api/draw/:category/athlete/:athleteId', requireAdmin, (req, res) => {
+  app.post(
+    '/api/draw/:category/athlete/:athleteId',
+    requireAdmin,
+    asyncHandler(async (req, res) => {
     const category = req.params.category;
     const athleteId = req.params.athleteId;
     if (!isValidCategory(category)) {
@@ -1182,18 +1296,22 @@ async function startServer(): Promise<void> {
       createdAt: new Date().toISOString(),
     });
 
-    persistAndBroadcast();
+    await persistAndBroadcast();
     res.json({
       newPair: result.newPair,
       createdMatches,
       state: store.state,
     });
-  });
+    })
+  );
 
   // --- Admin Protected Routes ---
 
   // Update tournament settings (courts, bestOf, startDate, startTime, matchDurationMinutes)
-  app.patch('/api/tournament/settings', requireAdmin, (req, res) => {
+  app.patch(
+    '/api/tournament/settings',
+    requireAdmin,
+    asyncHandler(async (req, res) => {
     const body = (req.body ?? {}) as Record<string, unknown>;
     if (typeof body.tournamentName === 'string') {
       const trimmed = body.tournamentName.trim();
@@ -1286,12 +1404,16 @@ async function startServer(): Promise<void> {
       }
       store.state.categoryDrawConfig = normalizeCategoryDrawConfig(merged);
     }
-    persistAndBroadcast();
+    await persistAndBroadcast();
     res.json(store.state);
-  });
+    })
+  );
 
   // Auto-arrange all scheduled match dates, times & courts (Admin only)
-  app.post('/api/schedule/auto-arrange', requireAdmin, (req, res) => {
+  app.post(
+    '/api/schedule/auto-arrange',
+    requireAdmin,
+    asyncHandler(async (req, res) => {
     const body = (req.body ?? {}) as Record<string, unknown>;
     if (isValidDateString(body.startDate)) {
       store.state.startDate = body.startDate.trim();
@@ -1321,12 +1443,16 @@ async function startServer(): Promise<void> {
       store.state.startDate
     );
 
-    persistAndBroadcast();
+    await persistAndBroadcast();
     res.json(store.state);
-  });
+    })
+  );
 
   // Admin adjusts individual match date, time, court, or order
-  app.patch('/api/matches/:id/schedule', requireAdmin, (req, res) => {
+  app.patch(
+    '/api/matches/:id/schedule',
+    requireAdmin,
+    asyncHandler(async (req, res) => {
     const id = req.params.id;
     const matchIdx = store.state.matches.findIndex((m) => m.id === id);
     if (matchIdx === -1) {
@@ -1384,9 +1510,10 @@ async function startServer(): Promise<void> {
       updatedAt: new Date().toISOString(),
     };
     store.state.matches[matchIdx] = updated;
-    persistAndBroadcast();
+    await persistAndBroadcast();
     res.json({ match: updated, state: store.state });
-  });
+    })
+  );
 
   // --- Admin Pair Management (Add / Edit / Delete pairs manually) ---
 
@@ -1539,7 +1666,10 @@ async function startServer(): Promise<void> {
   }
 
   // Add a pair manually (Admin only)
-  app.post('/api/pairs', requireAdmin, (req, res) => {
+  app.post(
+    '/api/pairs',
+    requireAdmin,
+    asyncHandler(async (req, res) => {
     const body = (req.body ?? {}) as Record<string, unknown>;
     const category = body.category;
     const player1Id = typeof body.player1Id === 'string' ? body.player1Id.trim() : '';
@@ -1604,12 +1734,16 @@ async function startServer(): Promise<void> {
       createdAt: now,
     });
 
-    persistAndBroadcast();
+    await persistAndBroadcast();
     res.status(201).json({ pair: savedPair, createdMatches, state: store.state });
-  });
+    })
+  );
 
   // Edit an existing pair's players or group (Admin only)
-  app.put('/api/pairs/:id', requireAdmin, (req, res) => {
+  app.put(
+    '/api/pairs/:id',
+    requireAdmin,
+    asyncHandler(async (req, res) => {
     const id = req.params.id;
     const idx = store.state.pairs.findIndex((p) => p.id === id);
     if (idx === -1) {
@@ -1689,49 +1823,61 @@ async function startServer(): Promise<void> {
     }
 
     const savedPair = store.state.pairs.find((p) => p.id === id) ?? updatedPair;
-    persistAndBroadcast();
+    await persistAndBroadcast();
     res.json({ pair: savedPair, state: store.state });
-  });
+    })
+  );
 
   // Delete a pair (Admin only)
-  app.delete('/api/pairs/:id', requireAdmin, (req, res) => {
-    const id = req.params.id;
-    const existing = store.state.pairs.find((p) => p.id === id);
-    if (!existing) {
-      res.status(404).json({ error: 'Không tìm thấy cặp thi đấu.' });
-      return;
-    }
-    store.state.pairs = store.state.pairs.filter((p) => p.id !== id);
-    store.state.matches = store.state.matches.filter(
-      (m) => !(m.status === 'scheduled' && (m.pairAId === id || m.pairBId === id))
-    );
-    reseedCategoryPairs(existing.category);
-    persistAndBroadcast();
-    res.json({ state: store.state });
-  });
+  app.delete(
+    '/api/pairs/:id',
+    requireAdmin,
+    asyncHandler(async (req, res) => {
+      const id = req.params.id;
+      const existing = store.state.pairs.find((p) => p.id === id);
+      if (!existing) {
+        res.status(404).json({ error: 'Không tìm thấy cặp thi đấu.' });
+        return;
+      }
+      store.state.pairs = store.state.pairs.filter((p) => p.id !== id);
+      store.state.matches = store.state.matches.filter(
+        (m) => !(m.status === 'scheduled' && (m.pairAId === id || m.pairBId === id))
+      );
+      reseedCategoryPairs(existing.category);
+      await persistAndBroadcast();
+      res.json({ state: store.state });
+    })
+  );
 
   // Add athlete
-  app.post('/api/athletes', requireAdmin, (req, res) => {
-    if (store.state.athletes.length >= 120) {
-      res.status(400).json({ error: 'Danh sách tối đa 120 vận động viên.' });
-      return;
-    }
-    const parsed = parseAthleteBody((req.body ?? {}) as Record<string, unknown>);
-    if (parsed.error || !parsed.value) {
-      res.status(400).json({ error: parsed.error ?? 'Dữ liệu không hợp lệ.' });
-      return;
-    }
-    const athlete: Athlete = {
-      id: `ath_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
-      ...parsed.value,
-    };
-    store.state.athletes.push(athlete);
-    persistAndBroadcast();
-    res.status(201).json({ athlete, state: store.state });
-  });
+  app.post(
+    '/api/athletes',
+    requireAdmin,
+    asyncHandler(async (req, res) => {
+      if (store.state.athletes.length >= 120) {
+        res.status(400).json({ error: 'Danh sách tối đa 120 vận động viên.' });
+        return;
+      }
+      const parsed = parseAthleteBody((req.body ?? {}) as Record<string, unknown>);
+      if (parsed.error || !parsed.value) {
+        res.status(400).json({ error: parsed.error ?? 'Dữ liệu không hợp lệ.' });
+        return;
+      }
+      const athlete: Athlete = {
+        id: `ath_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
+        ...parsed.value,
+      };
+      store.state.athletes.push(athlete);
+      await persistAndBroadcast();
+      res.status(201).json({ athlete, state: store.state });
+    })
+  );
 
   // Bulk import athletes (Admin only, supports append/merge or replace)
-  app.post('/api/athletes/import', requireAdmin, (req, res) => {
+  app.post(
+    '/api/athletes/import',
+    requireAdmin,
+    asyncHandler(async (req, res) => {
     const body = (req.body ?? {}) as Record<string, unknown>;
     const mode = body.mode === 'replace' ? 'replace' : 'append';
     const rawList = Array.isArray(body.athletes) ? body.athletes : null;
@@ -1805,73 +1951,89 @@ async function startServer(): Promise<void> {
       }
     }
 
-    persistAndBroadcast();
+    await persistAndBroadcast();
     res.status(201).json({
       addedCount,
       updatedCount,
       totalCount: store.state.athletes.length,
       state: store.state,
     });
-  });
+    })
+  );
 
   // Update athlete
-  app.put('/api/athletes/:id', requireAdmin, (req, res) => {
-    const id = req.params.id;
-    const idx = store.state.athletes.findIndex((a) => a.id === id);
-    if (idx === -1) {
-      res.status(404).json({ error: 'Không tìm thấy vận động viên.' });
-      return;
-    }
-    const parsed = parseAthleteBody((req.body ?? {}) as Record<string, unknown>);
-    if (parsed.error || !parsed.value) {
-      res.status(400).json({ error: parsed.error ?? 'Dữ liệu không hợp lệ.' });
-      return;
-    }
-    const updated: Athlete = { id, ...parsed.value };
-    store.state.athletes[idx] = updated;
-    persistAndBroadcast();
-    res.json({ athlete: updated, state: store.state });
-  });
+  app.put(
+    '/api/athletes/:id',
+    requireAdmin,
+    asyncHandler(async (req, res) => {
+      const id = req.params.id;
+      const idx = store.state.athletes.findIndex((a) => a.id === id);
+      if (idx === -1) {
+        res.status(404).json({ error: 'Không tìm thấy vận động viên.' });
+        return;
+      }
+      const parsed = parseAthleteBody((req.body ?? {}) as Record<string, unknown>);
+      if (parsed.error || !parsed.value) {
+        res.status(400).json({ error: parsed.error ?? 'Dữ liệu không hợp lệ.' });
+        return;
+      }
+      const updated: Athlete = { id, ...parsed.value };
+      store.state.athletes[idx] = updated;
+      await persistAndBroadcast();
+      res.json({ athlete: updated, state: store.state });
+    })
+  );
 
   // Delete athlete
-  app.delete('/api/athletes/:id', requireAdmin, (req, res) => {
-    const id = req.params.id;
-    const before = store.state.athletes.length;
-    store.state.athletes = store.state.athletes.filter((a) => a.id !== id);
-    if (store.state.athletes.length === before) {
-      res.status(404).json({ error: 'Không tìm thấy vận động viên.' });
-      return;
-    }
-    persistAndBroadcast();
-    res.json({ state: store.state });
-  });
+  app.delete(
+    '/api/athletes/:id',
+    requireAdmin,
+    asyncHandler(async (req, res) => {
+      const id = req.params.id;
+      const before = store.state.athletes.length;
+      store.state.athletes = store.state.athletes.filter((a) => a.id !== id);
+      if (store.state.athletes.length === before) {
+        res.status(404).json({ error: 'Không tìm thấy vận động viên.' });
+        return;
+      }
+      await persistAndBroadcast();
+      res.json({ state: store.state });
+    })
+  );
 
   // Admin resets a category's pairs/matches to open a fresh member self-draw session
-  app.post('/api/draw/:category/reset', requireAdmin, (req, res) => {
-    const category = req.params.category;
-    if (!isValidCategory(category)) {
-      res.status(400).json({ error: 'Nội dung thi đấu không hợp lệ.' });
-      return;
-    }
-    store.state.pairs = store.state.pairs.filter((p) => p.category !== category);
-    store.state.matches = store.state.matches.filter((m) => m.category !== category);
+  app.post(
+    '/api/draw/:category/reset',
+    requireAdmin,
+    asyncHandler(async (req, res) => {
+      const category = req.params.category;
+      if (!isValidCategory(category)) {
+        res.status(400).json({ error: 'Nội dung thi đấu không hợp lệ.' });
+        return;
+      }
+      store.state.pairs = store.state.pairs.filter((p) => p.category !== category);
+      store.state.matches = store.state.matches.filter((m) => m.category !== category);
 
-    pushNotification({
-      id: `notif_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`,
-      type: 'draw_complete',
-      category,
-      title: `Mở phiên bốc thăm · ${CATEGORY_LABELS[category]}`,
-      message: `Quản trị viên đã mở phiên bốc thăm mới cho nội dung ${CATEGORY_LABELS[category]}. Chọn tên vận động viên để bắt đầu bốc thăm ngẫu nhiên!`,
-      speechText: `Thông báo mở phiên bốc thăm mới nội dung ${CATEGORY_LABELS[category]}. Mời ban tổ chức và các vận động viên theo dõi kết quả bốc thăm.`,
-      createdAt: new Date().toISOString(),
-    });
+      pushNotification({
+        id: `notif_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`,
+        type: 'draw_complete',
+        category,
+        title: `Mở phiên bốc thăm · ${CATEGORY_LABELS[category]}`,
+        message: `Quản trị viên đã mở phiên bốc thăm mới cho nội dung ${CATEGORY_LABELS[category]}. Chọn tên vận động viên để bắt đầu bốc thăm ngẫu nhiên!`,
+        speechText: `Thông báo mở phiên bốc thăm mới nội dung ${CATEGORY_LABELS[category]}. Mời ban tổ chức và các vận động viên theo dõi kết quả bốc thăm.`,
+        createdAt: new Date().toISOString(),
+      });
 
-    persistAndBroadcast();
-    res.json({ state: store.state });
-  });
+      await persistAndBroadcast();
+      res.json({ state: store.state });
+    })
+  );
 
   // Admin bulk random A×D / B×C or balanced draw for a category
-  app.post('/api/draw/:category', requireAdmin, (req, res) => {
+  app.post(
+    '/api/draw/:category',
+    requireAdmin,
+    asyncHandler(async (req, res) => {
     const category = req.params.category;
     if (!isValidCategory(category)) {
       res.status(400).json({ error: 'Nội dung thi đấu không hợp lệ.' });
@@ -1939,7 +2101,7 @@ async function startServer(): Promise<void> {
       createdAt: new Date().toISOString(),
     });
 
-    persistAndBroadcast();
+    await persistAndBroadcast();
     res.json({
       pairsCreated: result.pairs.length,
       matchesCreated: result.matches.length,
@@ -1948,47 +2110,55 @@ async function startServer(): Promise<void> {
       balanceSummary: result.balanceSummary,
       state: store.state,
     });
-  });
+    })
+  );
 
   // Generate knockout stage (Admin only)
-  app.post('/api/knockout/:category', requireAdmin, (req, res) => {
-    const category = req.params.category;
-    if (!isValidCategory(category)) {
-      res.status(400).json({ error: 'Nội dung thi đấu không hợp lệ.' });
-      return;
-    }
+  app.post(
+    '/api/knockout/:category',
+    requireAdmin,
+    asyncHandler(async (req, res) => {
+      const category = req.params.category;
+      if (!isValidCategory(category)) {
+        res.status(400).json({ error: 'Nội dung thi đấu không hợp lệ.' });
+        return;
+      }
 
-    const created = generateKnockoutMatches(store.state, category);
-    if (created.length === 0) {
-      res.status(400).json({
-        error: 'Chưa đủ bảng đấu hoặc cặp đấu để tạo vòng loại trực tiếp.',
+      const created = generateKnockoutMatches(store.state, category);
+      if (created.length === 0) {
+        res.status(400).json({
+          error: 'Chưa đủ bảng đấu hoặc cặp đấu để tạo vòng loại trực tiếp.',
+        });
+        return;
+      }
+
+      store.state.matches = [
+        ...store.state.matches.filter((m) => !(m.category === category && m.stage !== 'group')),
+        ...created,
+      ];
+
+      pushNotification({
+        id: `notif_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`,
+        type: 'next_match',
+        category,
+        court: created[0].court,
+        matchId: created[0].id,
+        title: `Vòng loại trực tiếp · ${CATEGORY_LABELS[category]}`,
+        message: `Đã xếp lịch ${created.map((c) => `${c.stageLabel} (${c.scheduledTime} · Sân ${c.court}): ${c.pairAName} vs ${c.pairBName}`).join(' · ')}.`,
+        speechText: buildCourtCallSpeech(created[0]),
+        createdAt: new Date().toISOString(),
       });
-      return;
-    }
 
-    store.state.matches = [
-      ...store.state.matches.filter((m) => !(m.category === category && m.stage !== 'group')),
-      ...created,
-    ];
-
-    pushNotification({
-      id: `notif_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`,
-      type: 'next_match',
-      category,
-      court: created[0].court,
-      matchId: created[0].id,
-      title: `Vòng loại trực tiếp · ${CATEGORY_LABELS[category]}`,
-      message: `Đã xếp lịch ${created.map((c) => `${c.stageLabel} (${c.scheduledTime} · Sân ${c.court}): ${c.pairAName} vs ${c.pairBName}`).join(' · ')}.`,
-      speechText: buildCourtCallSpeech(created[0]),
-      createdAt: new Date().toISOString(),
-    });
-
-    persistAndBroadcast();
-    res.json({ created, state: store.state });
-  });
+      await persistAndBroadcast();
+      res.json({ created, state: store.state });
+    })
+  );
 
   // Update match score (Admin only)
-  app.patch('/api/matches/:id/score', requireAdmin, (req, res) => {
+  app.patch(
+    '/api/matches/:id/score',
+    requireAdmin,
+    asyncHandler(async (req, res) => {
     const id = req.params.id;
     const matchIdx = store.state.matches.findIndex((m) => m.id === id);
     if (matchIdx === -1) {
@@ -2214,75 +2384,101 @@ async function startServer(): Promise<void> {
       }
     }
 
-    persistAndBroadcast();
+    await persistAndBroadcast();
     res.json({
       match: updatedMatch,
       notifiedNextMatch,
       state: store.state,
     });
-  });
+    })
+  );
 
   // Manual court call notification (Admin only)
-  app.post('/api/notifications/call', requireAdmin, (req, res) => {
-    const matchId = typeof req.body?.matchId === 'string' ? req.body.matchId : '';
-    const match = store.state.matches.find((m) => m.id === matchId);
-    if (!match) {
-      res.status(404).json({ error: 'Không tìm thấy trận đấu để gọi sân.' });
-      return;
-    }
-    const dateShort = formatDateShortVi(match.scheduledDate);
-    const whenText = dateShort ? `${dateShort} · ${match.scheduledTime}` : match.scheduledTime;
-    const notif: NotificationItem = {
-      id: `notif_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`,
-      type: 'court_call',
-      category: match.category,
-      matchId: match.id,
-      court: match.court,
-      title: `Thông báo gọi sân · Sân ${match.court} (${whenText})`,
-      message: `Mời cặp ${match.pairAName} gặp ${match.pairBName} (${CATEGORY_LABELS[match.category]} · ${match.stageLabel}) khẩn trương vào Sân ${match.court}!`,
-      speechText: buildCourtCallSpeech(match),
-      pairNames: [match.pairAName, match.pairBName],
-      createdAt: new Date().toISOString(),
-    };
-    pushNotification(notif);
-    persistAndBroadcast();
-    res.json({ notification: notif, state: store.state });
-  });
+  app.post(
+    '/api/notifications/call',
+    requireAdmin,
+    asyncHandler(async (req, res) => {
+      const matchId = typeof req.body?.matchId === 'string' ? req.body.matchId : '';
+      const match = store.state.matches.find((m) => m.id === matchId);
+      if (!match) {
+        res.status(404).json({ error: 'Không tìm thấy trận đấu để gọi sân.' });
+        return;
+      }
+      const dateShort = formatDateShortVi(match.scheduledDate);
+      const whenText = dateShort ? `${dateShort} · ${match.scheduledTime}` : match.scheduledTime;
+      const notif: NotificationItem = {
+        id: `notif_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`,
+        type: 'court_call',
+        category: match.category,
+        matchId: match.id,
+        court: match.court,
+        title: `Thông báo gọi sân · Sân ${match.court} (${whenText})`,
+        message: `Mời cặp ${match.pairAName} gặp ${match.pairBName} (${CATEGORY_LABELS[match.category]} · ${match.stageLabel}) khẩn trương vào Sân ${match.court}!`,
+        speechText: buildCourtCallSpeech(match),
+        pairNames: [match.pairAName, match.pairBName],
+        createdAt: new Date().toISOString(),
+      };
+      pushNotification(notif);
+      await persistAndBroadcast();
+      res.json({ notification: notif, state: store.state });
+    })
+  );
 
   // Reset active tournament to fresh demo data (Admin only; preserves other archived tournaments)
-  app.post('/api/tournament/reset-demo', requireAdmin, (_req, res) => {
-    const fresh = createSeedTournamentState();
-    fresh.id = store.state.id;
-    store.state = fresh;
-    persistAndBroadcast();
-    res.json(store.state);
-  });
+  app.post(
+    '/api/tournament/reset-demo',
+    requireAdmin,
+    asyncHandler(async (_req, res) => {
+      const fresh = createSeedTournamentState();
+      fresh.id = store.state.id;
+      store.state = fresh;
+      await persistAndBroadcast();
+      res.json(store.state);
+    })
+  );
 
-  // Download packaged Netlify-ready PWA bundle (.zip)
-  app.get('/api/export/pwa-netlify-zip', (_req, res) => {
-    const zipPath = path.resolve(process.cwd(), 'exports', 'cau-long-nct-pwa-netlify.zip');
-    if (!fs.existsSync(zipPath)) {
-      res.status(404).json({ error: 'Gói PWA chưa được đóng gói. Vui lòng thử lại sau.' });
-      return;
-    }
-    res.setHeader('Content-Type', 'application/zip');
-    res.setHeader('Content-Disposition', 'attachment; filename="cau-long-nct-pwa-netlify.zip"');
-    res.sendFile(zipPath);
-  });
-
-  // Ensure unmatched /api/* routes always return JSON 404 rather than Vite SPA index.html (200)
+  // Ensure unmatched /api/* routes always return JSON 404 rather than SPA index.html (200)
   app.use('/api', (_req, res) => {
     res.status(404).json({ error: 'API endpoint không tồn tại.' });
   });
 
-  // Mount Vite middleware in dev, or serve dist in production
-  let viteServer: Awaited<ReturnType<typeof createViteServer>> | null = null;
+  // Centralized JSON error handler for /api/* routes
+  app.use('/api', (err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    console.error('API route error:', err);
+    if (res.headersSent) return;
+    res.status(500).json({
+      error: 'Không thể lưu hoặc đồng bộ dữ liệu lúc này. Vui lòng thử lại.',
+    });
+  });
+
+  const closeSseClients = (): void => {
+    for (const client of sseClients) {
+      try {
+        client.end();
+      } catch {
+        // ignore closed client
+      }
+    }
+    sseClients.clear();
+  };
+
+  return { app, closeSseClients };
+}
+
+async function startServer(): Promise<void> {
+  const persistence = createAutoPersistence();
+  const { app, closeSseClients } = createApiAppWithLifecycle(persistence);
+
+  // Mount Vite middleware in dev (loaded dynamically so serverless esbuild doesn't bundle Vite)
+  let viteServer: { middlewares: express.RequestHandler; close: () => Promise<void> } | null = null;
   if (process.env.NODE_ENV !== 'production') {
     const disableHmr = process.env.DISABLE_HMR === 'true';
-    viteServer = await createViteServer({
+    const viteModuleId = 'vite';
+    const viteMod = (await import(viteModuleId)) as typeof import('vite');
+    viteServer = await viteMod.createServer({
       server: {
         middlewareMode: true,
-        hmr: disableHmr ? false : undefined,
+        hmr: false,
         watch: disableHmr ? null : undefined,
       },
       appType: 'spa',
@@ -2297,18 +2493,11 @@ async function startServer(): Promise<void> {
   }
 
   const httpServer = app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Server listening on http://0.0.0.0:${PORT}`);
+    console.log(`Server listening on http://0.0.0.0:${PORT} (storage: ${persistence.mode})`);
   });
 
   const shutdown = () => {
-    for (const client of sseClients) {
-      try {
-        client.end();
-      } catch {
-        // ignore closed client
-      }
-    }
-    sseClients.clear();
+    closeSseClients();
     httpServer.close(() => {
       if (viteServer) {
         void viteServer.close().finally(() => process.exit(0));
@@ -2323,7 +2512,29 @@ async function startServer(): Promise<void> {
   process.once('SIGINT', shutdown);
 }
 
-startServer().catch((err) => {
-  console.error('Failed to start server:', err);
-  process.exit(1);
-});
+const isDirectRun = (() => {
+  if (
+    process.env.AWS_LAMBDA_FUNCTION_NAME ||
+    process.env.NETLIFY ||
+    process.env.NETLIFY_BLOBS_CONTEXT
+  ) {
+    return false;
+  }
+  if (typeof process.argv[1] !== 'string') return false;
+  try {
+    const metaUrl = typeof import.meta === 'object' ? import.meta.url : undefined;
+    if (typeof metaUrl === 'string' && metaUrl.startsWith('file:')) {
+      return path.resolve(process.argv[1]) === fileURLToPath(metaUrl);
+    }
+  } catch {
+    // Ignore in CJS serverless bundles where import.meta is empty
+  }
+  return false;
+})();
+
+if (isDirectRun) {
+  startServer().catch((err) => {
+    console.error('Failed to start server:', err);
+    process.exit(1);
+  });
+}
