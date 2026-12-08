@@ -154,12 +154,17 @@ function resolveServerPort(): number {
   return Number.isInteger(envPort) && envPort > 0 ? envPort : 3000;
 }
 
+function isPlaceholderEnvValue(val: string): boolean {
+  return /^(my_|your_|replace_|change_me|example_|placeholder|<.*>)/i.test(val);
+}
+
 const PORT = resolveServerPort();
 const TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
-const ENV_SESSION_SECRET =
-  process.env.SESSION_SECRET && process.env.SESSION_SECRET.trim().length >= 16
-    ? process.env.SESSION_SECRET.trim()
-    : null;
+const ENV_SESSION_SECRET = (() => {
+  const raw = process.env.SESSION_SECRET?.trim().replace(/^["']|["']$/g, '').trim();
+  if (!raw || raw.length < 16 || isPlaceholderEnvValue(raw)) return null;
+  return raw;
+})();
 
 function createDefaultPersistedFile(): PersistedFile {
   const seed = createSeedTournamentState();
@@ -359,8 +364,9 @@ function hydratePersistedStore(parsed: LegacyPersistedFile | null): {
 // --- Password & Token Security Helpers ---
 
 function getEnvAdminPasscode(): string | null {
-  const val = process.env.ADMIN_PASSCODE?.trim();
-  return val && val.length > 0 ? val : null;
+  const raw = process.env.ADMIN_PASSCODE?.trim().replace(/^["']|["']$/g, '').trim();
+  if (!raw || raw.length === 0 || isPlaceholderEnvValue(raw)) return null;
+  return raw;
 }
 
 function hashPassword(password: string, saltHex?: string): { salt: string; hash: string } {
@@ -593,9 +599,25 @@ function createApiAppWithLifecycle(
 
   function getSessionSecret(): string {
     if (ENV_SESSION_SECRET) return ENV_SESSION_SECRET;
-    if (!rawStore.sessionSecret || rawStore.sessionSecret.length < 32) {
-      rawStore.sessionSecret = crypto.randomBytes(32).toString('hex');
+    const envPass = getEnvAdminPasscode();
+    if (envPass) {
+      return crypto
+        .createHash('sha256')
+        .update(`nct-badminton-session-v1:${envPass}`)
+        .digest('hex');
     }
+    if (rawStore.sessionSecret && rawStore.sessionSecret.length >= 32) {
+      return rawStore.sessionSecret;
+    }
+    if (rawStore.adminCredential?.salt && rawStore.adminCredential?.hash) {
+      return crypto
+        .createHash('sha256')
+        .update(
+          `nct-badminton-cred-v1:${rawStore.adminCredential.salt}:${rawStore.adminCredential.hash}`
+        )
+        .digest('hex');
+    }
+    rawStore.sessionSecret = crypto.randomBytes(32).toString('hex');
     return rawStore.sessionSecret;
   }
 

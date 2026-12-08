@@ -8,6 +8,7 @@ interface AdminAuthModalProps {
   authStatus: AuthStatus;
   onClose: () => void;
   onAuthenticated: (token: string) => void;
+  onRefreshAuthStatus?: () => Promise<void>;
 }
 
 export function AdminAuthModal({
@@ -15,6 +16,7 @@ export function AdminAuthModal({
   authStatus,
   onClose,
   onAuthenticated,
+  onRefreshAuthStatus,
 }: AdminAuthModalProps) {
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
@@ -49,7 +51,11 @@ export function AdminAuthModal({
       onAuthenticated(res.token);
       onClose();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Không thể xác thực quản trị viên.');
+      const msg = err instanceof Error ? err.message : 'Không thể xác thực quản trị viên.';
+      setError(msg);
+      if (isSetup && onRefreshAuthStatus && msg.includes('đã được thiết lập')) {
+        void onRefreshAuthStatus();
+      }
     } finally {
       setSubmitting(false);
     }
@@ -73,7 +79,9 @@ export function AdminAuthModal({
             <p className="text-sm text-slate-500 mt-1">
               {isSetup
                 ? 'Tạo mật khẩu cho ban tổ chức để bấm bốc thăm VĐV, điều chỉnh giờ thi đấu và cập nhật tỉ số. Thành viên khác chỉ cần mở xem trực tiếp.'
-                : 'Chỉ quản trị viên mới có quyền bấm bốc thăm, điều chỉnh thời gian thi đấu và cập nhật kết quả trận đấu.'}
+                : authStatus.envConfigured
+                  ? 'Nhập mật khẩu quản trị viên đã cấu hình trong biến môi trường ADMIN_PASSCODE để điều hành giải đấu.'
+                  : 'Chỉ quản trị viên mới có quyền bấm bốc thăm, điều chỉnh thời gian thi đấu và cập nhật kết quả trận đấu.'}
             </p>
           </div>
           <button

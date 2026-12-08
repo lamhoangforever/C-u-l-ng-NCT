@@ -129,6 +129,7 @@ export default function App() {
   const lastSyncedTournamentIdRef = useRef('');
   const lastNotifIdRef = useRef<string | null>(null);
   const syncInFlightRef = useRef(false);
+  const stateVersionRef = useRef(0);
   audioSettingsRef.current = audioSettings;
   activeTabRef.current = activeTab;
 
@@ -167,6 +168,7 @@ export default function App() {
   const applyStateUpdate = useCallback((raw: unknown): TournamentState | null => {
     const normalized = normalizeClientTournamentState(raw);
     if (!normalized) return null;
+    stateVersionRef.current += 1;
     lastSyncedUpdatedAtRef.current = normalized.updatedAt;
     lastSyncedTournamentIdRef.current = normalized.id;
     if (lastNotifIdRef.current === null && normalized.notifications[0]?.id) {
@@ -187,9 +189,13 @@ export default function App() {
     async (force = false) => {
       if (syncInFlightRef.current) return;
       syncInFlightRef.current = true;
+      const startVersion = stateVersionRef.current;
       if (force) setSyncingNow(true);
       try {
         const meta = await api.getSync();
+        if (!force && stateVersionRef.current !== startVersion) {
+          return;
+        }
         const hasRemoteChange =
           force ||
           meta.updatedAt !== lastSyncedUpdatedAtRef.current ||
@@ -201,6 +207,10 @@ export default function App() {
             api.getState(),
             api.getTournaments(),
           ]);
+          // Avoid clobbering a newer local Admin mutation that finished while this poll was in flight
+          if (!force && stateVersionRef.current !== startVersion) {
+            return;
+          }
           const normalized = applyStateUpdate(freshState);
           if (normalized) {
             setActiveTournamentId(freshTournaments.activeTournamentId || normalized.id);
@@ -214,8 +224,17 @@ export default function App() {
             setTournaments(freshTournaments.tournaments);
           }
         }
-      } catch {
-        // Ignore transient background sync errors
+      } catch (err) {
+        if (force) {
+          setLiveBanner({
+            id: `sync_err_${Date.now()}`,
+            type: 'court_call',
+            title: 'Không thể đồng bộ dữ liệu',
+            message:
+              err instanceof Error ? err.message : 'Vui lòng kiểm tra kết nối mạng và thử lại.',
+            createdAt: new Date().toISOString(),
+          });
+        }
       } finally {
         syncInFlightRef.current = false;
         if (force) setSyncingNow(false);
@@ -379,6 +398,7 @@ export default function App() {
 
   async function handleAuthenticated(token: string) {
     setAdminToken(token);
+    setAuthStatus((prev) => ({ ...prev, authenticated: true, needsSetup: false }));
     await refreshAuthStatus(token);
   }
 
@@ -1268,6 +1288,7 @@ export default function App() {
         authStatus={authStatus}
         onClose={() => setAdminModalOpen(false)}
         onAuthenticated={handleAuthenticated}
+        onRefreshAuthStatus={() => refreshAuthStatus(adminToken)}
       />
     </div>
   );
