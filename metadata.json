@@ -1,0 +1,6 @@
+{
+  "name": "Cầu Lông Cup — Giải Nội Bộ",
+  "description": "Ứng dụng quản lý giải cầu lông nội bộ: quản lý vận động viên, ghép cặp cân bằng trình độ, bốc thăm chia bảng, cập nhật tỉ số từng ván trực tiếp và thông báo gọi sân tự động.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
