@@ -51,7 +51,7 @@ import {
   unlockCourtAudio,
   type AnnouncerSnapshot,
 } from './lib/sound';
-import { BottomNav, Header, type NavTab } from './components/Header';
+import { Header, type NavTab } from './components/Header';
 import { MatchesView } from './components/MatchesView';
 import { GroupsView } from './components/GroupsView';
 import { AthletesView } from './components/AthletesView';
@@ -910,7 +910,7 @@ export default function App() {
 
       {/* Incoming real-time court notification toast with 1-tap speaker replay */}
       {liveBanner && (
-        <div className="fixed top-14 md:top-20 left-3 right-3 md:left-auto md:right-6 md:max-w-md z-40">
+        <div className="fixed top-[108px] md:top-20 left-3 right-3 md:left-auto md:right-6 md:max-w-md z-40">
           <div className="bg-slate-900 text-white rounded-2xl p-4 shadow-xl flex items-start gap-3">
             <Bell className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
             <div className="min-w-0 flex-1">
@@ -1280,12 +1280,6 @@ export default function App() {
           </div>
         )}
       </main>
-
-      <BottomNav
-        activeTab={activeTab}
-        onSelectTab={handleSelectTab}
-        unreadCount={unreadCount}
-      />
 
       {state && effectiveIsAdmin && (
         <>
