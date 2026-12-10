@@ -28,7 +28,7 @@ import type {
   TournamentState,
   TournamentSummary,
 } from './types';
-import { api } from './lib/api';
+import { api, ApiError } from './lib/api';
 import {
   createDefaultCategoryDrawConfig,
   DEFAULT_FINAL_FORMAT,
@@ -127,6 +127,7 @@ export default function App() {
   const activeTabRef = useRef(activeTab);
   const lastSyncedUpdatedAtRef = useRef('');
   const lastSyncedTournamentIdRef = useRef('');
+  const lastSyncVersionRef = useRef('');
   const lastNotifIdRef = useRef<string | null>(null);
   const syncInFlightRef = useRef(false);
   const stateVersionRef = useRef(0);
@@ -196,8 +197,13 @@ export default function App() {
         if (!force && stateVersionRef.current !== startVersion) {
           return;
         }
+        const versionChanged =
+          Boolean(meta.syncVersion) &&
+          Boolean(lastSyncVersionRef.current) &&
+          meta.syncVersion !== lastSyncVersionRef.current;
         const hasRemoteChange =
           force ||
+          versionChanged ||
           meta.updatedAt !== lastSyncedUpdatedAtRef.current ||
           meta.activeTournamentId !== lastSyncedTournamentIdRef.current;
 
@@ -213,6 +219,9 @@ export default function App() {
           }
           const normalized = applyStateUpdate(freshState);
           if (normalized) {
+            if (meta.syncVersion) {
+              lastSyncVersionRef.current = meta.syncVersion;
+            }
             setActiveTournamentId(freshTournaments.activeTournamentId || normalized.id);
             setViewingState((prev) => (prev && prev.id === normalized.id ? null : prev));
             const newest = normalized.notifications[0];
@@ -223,6 +232,18 @@ export default function App() {
           if (Array.isArray(freshTournaments.tournaments)) {
             setTournaments(freshTournaments.tournaments);
           }
+        } else if (meta.syncVersion && !lastSyncVersionRef.current) {
+          lastSyncVersionRef.current = meta.syncVersion;
+        }
+
+        if (force) {
+          setLiveBanner({
+            id: `sync_ok_${Date.now()}`,
+            type: 'draw_complete',
+            title: 'Đã đồng bộ dữ liệu mới nhất',
+            message: 'Dữ liệu bảng đấu, tỉ số và danh sách VĐV đã được cập nhật từ máy chủ.',
+            createdAt: new Date().toISOString(),
+          });
         }
       } catch (err) {
         if (force) {
@@ -270,20 +291,30 @@ export default function App() {
     let active = true;
     let es: EventSource | null = null;
     let pollTimer: number | null = null;
+    let currentPollMs = 0;
 
-    const startSyncPolling = () => {
-      if (pollTimer !== null || !active) return;
+    const startSyncPolling = (intervalMs: number) => {
+      if (!active) return;
+      if (pollTimer !== null && currentPollMs <= intervalMs) return;
+      if (pollTimer !== null) {
+        window.clearInterval(pollTimer);
+      }
+      currentPollMs = intervalMs;
       pollTimer = window.setInterval(() => {
         if (!document.hidden) {
           void syncFromServer(false);
         }
-      }, 5000);
+      }, intervalMs);
     };
 
     const handleVisibilityOrFocus = () => {
       if (document.visibilityState === 'visible') {
         void syncFromServer(false);
       }
+    };
+
+    const handleOnlineOrPageShow = () => {
+      void syncFromServer(false);
     };
 
     async function init() {
@@ -299,19 +330,27 @@ export default function App() {
         if (!normalizedInitial) {
           throw new Error('Dữ liệu giải đấu không hợp lệ. Vui lòng tải lại trang.');
         }
+        if (syncMeta?.syncVersion) {
+          lastSyncVersionRef.current = syncMeta.syncVersion;
+        }
         setTournaments(Array.isArray(tournamentsRes.tournaments) ? tournamentsRes.tournaments : []);
         setActiveTournamentId(tournamentsRes.activeTournamentId || normalizedInitial.id);
         setAuthStatus(status);
         setLoadError(null);
 
         window.addEventListener('focus', handleVisibilityOrFocus);
+        window.addEventListener('online', handleOnlineOrPageShow);
+        window.addEventListener('pageshow', handleOnlineOrPageShow);
         document.addEventListener('visibilitychange', handleVisibilityOrFocus);
 
-        // Use SSE on live Node server, and lightweight /api/sync polling on Netlify Functions
+        // Use SSE on live single-instance Node server + safety-net polling,
+        // and fast 4s /api/sync polling on Netlify Functions / shared cloud store
         const useSse =
           syncMeta?.storageMode !== 'netlify-blobs' && typeof EventSource !== 'undefined';
 
         if (useSse) {
+          // Keep a gentle 10s safety-net poll even while SSE is active in case a proxy stalls SSE
+          startSyncPolling(10_000);
           es = new EventSource('/api/events');
           es.addEventListener('state', (evt) => {
             try {
@@ -352,11 +391,11 @@ export default function App() {
           });
 
           es.onerror = () => {
-            // Seamlessly fall back to /api/sync polling if SSE stream cannot stay open
-            startSyncPolling();
+            // Seamlessly switch to fast /api/sync polling if SSE stream cannot stay open
+            startSyncPolling(4_000);
           };
         } else {
-          startSyncPolling();
+          startSyncPolling(4_000);
         }
       } catch (err) {
         if (!active) return;
@@ -374,6 +413,8 @@ export default function App() {
         window.clearInterval(pollTimer);
       }
       window.removeEventListener('focus', handleVisibilityOrFocus);
+      window.removeEventListener('online', handleOnlineOrPageShow);
+      window.removeEventListener('pageshow', handleOnlineOrPageShow);
       document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
     };
   }, [applyStateUpdate, handleIncomingNotification, syncFromServer]);
@@ -522,13 +563,17 @@ export default function App() {
   async function handleDrawForAthlete(
     category: Category,
     athleteId: string,
-    allowedPartnerTiers?: SkillTier[]
+    allowedPartnerTiers?: SkillTier[],
+    preferredGroupCount?: number
   ) {
+    const effectiveGroupCount =
+      preferredGroupCount ?? state?.categoryDrawConfig?.[category]?.groupCount;
     const res = await api.drawForAthlete(
       category,
       athleteId,
       adminToken,
-      allowedPartnerTiers
+      allowedPartnerTiers,
+      effectiveGroupCount
     );
     applyStateUpdate(res.state);
     return {
@@ -559,6 +604,33 @@ export default function App() {
     applyStateUpdate(res.state);
   }
 
+  function reportMutationError(actionLabel: string, err: unknown) {
+    if (err instanceof ApiError && err.status === 401) {
+      setAdminToken(null);
+      setAuthStatus((prev) => ({ ...prev, authenticated: false }));
+      void refreshAuthStatus(null);
+      setAdminModalOpen(true);
+      setLiveBanner({
+        id: `auth_err_${Date.now()}`,
+        type: 'court_call',
+        title: 'Phiên quản trị đã hết hạn',
+        message: 'Vui lòng đăng nhập lại quyền quản trị viên để lưu và đồng bộ thay đổi.',
+        createdAt: new Date().toISOString(),
+      });
+      return;
+    }
+    setLiveBanner({
+      id: `save_err_${Date.now()}`,
+      type: 'court_call',
+      title: `Không thể ${actionLabel}`,
+      message:
+        err instanceof Error
+          ? err.message
+          : 'Không thể lưu thay đổi lên máy chủ. Vui lòng thử lại.',
+      createdAt: new Date().toISOString(),
+    });
+  }
+
   async function handleAutoArrangeSchedule() {
     if (!isAdmin || !state) return;
     setArrangingSchedule(true);
@@ -573,16 +645,20 @@ export default function App() {
         adminToken
       );
       applyStateUpdate(next);
-    } catch {
-      // Keep current valid tournament state on transient request failure
+    } catch (err) {
+      reportMutationError('xếp lại giờ đấu', err);
     } finally {
       setArrangingSchedule(false);
     }
   }
 
   async function handleCallCourt(match: Match) {
-    const res = await api.callCourt(match.id, adminToken);
-    applyStateUpdate(res.state);
+    try {
+      const res = await api.callCourt(match.id, adminToken);
+      applyStateUpdate(res.state);
+    } catch (err) {
+      reportMutationError('gọi sân thi đấu', err);
+    }
   }
 
   async function handleGenerateDraw(
@@ -666,6 +742,12 @@ export default function App() {
     applyStateUpdate(res.state);
   }
 
+  async function handleRebalanceGroups(category: Category, groupCount: number) {
+    const res = await api.rebalanceCategoryGroups(category, groupCount, adminToken);
+    applyStateUpdate(res.state);
+    return res.groupSummaries;
+  }
+
   async function handleSettingsChange(
     patch: Partial<
       Pick<
@@ -685,8 +767,8 @@ export default function App() {
     try {
       const next = await api.updateSettings(patch, adminToken);
       applyStateUpdate(next);
-    } catch {
-      // Keep current valid tournament state on transient request failure
+    } catch (err) {
+      reportMutationError('lưu cài đặt giải đấu', err);
     }
   }
 
@@ -1153,6 +1235,7 @@ export default function App() {
                 }
                 onGenerateDraw={handleGenerateDraw}
                 onResetCategoryDraw={handleResetCategoryDraw}
+                onRebalanceGroups={handleRebalanceGroups}
                 onGenerateKnockout={handleGenerateKnockout}
                 onSpeakCategoryDraw={handleSpeakCategoryDraw}
                 onSpeakMatch={handleSpeakMatch}

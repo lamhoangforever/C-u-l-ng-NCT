@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { getStore } from '@netlify/blobs';
@@ -34,15 +35,17 @@ export interface StorePersistence {
 const NETLIFY_STORE_NAME = 'badminton-nct-store';
 const NETLIFY_BLOB_KEY = 'tournament-store-v1';
 
+const NETLIFY_SITE_ID_UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const NETLIFY_SITE_DOMAIN_RE =
+  /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.netlify\.app)?$/i;
+
 function sanitizeEnvValue(raw: string | undefined): string | null {
   if (!raw) return null;
   const trimmed = raw.trim().replace(/^["']|["']$/g, '').trim();
   if (!trimmed) return null;
   // Ignore obvious template placeholders that may be auto-injected in dev environments
-  if (
-    /^(your_|my_|replace_|example_|placeholder|<.*>)/i.test(trimmed) ||
-    /^https?:\/\//i.test(trimmed)
-  ) {
+  if (/^(your_|my_|replace_|example_|placeholder|<.*>)/i.test(trimmed)) {
     return null;
   }
   return trimmed;
@@ -64,14 +67,76 @@ function isNetlifyServerlessRuntime(): boolean {
   );
 }
 
-function getExplicitNetlifyCreds(): { siteID: string; token: string } | null {
-  const siteID = sanitizeEnvValue(process.env.NETLIFY_SITE_ID);
-  const token = sanitizeEnvValue(process.env.NETLIFY_AUTH_TOKEN);
-  if (!siteID || !token) return null;
-  return { siteID, token };
+interface ParsedExternalNetlifyConfig {
+  siteID: string | null;
+  siteDomain: string | null;
+  token: string;
 }
 
-function getNetlifyBlobStore(consistency: 'strong' | 'eventual' = 'strong') {
+function parseExternalNetlifyConfig(): ParsedExternalNetlifyConfig | null {
+  const rawSiteId = sanitizeEnvValue(process.env.NETLIFY_SITE_ID);
+  const token = sanitizeEnvValue(process.env.NETLIFY_AUTH_TOKEN);
+  if (!rawSiteId || !token) return null;
+  if (token.length < 16 || /\s/.test(token)) return null;
+
+  if (NETLIFY_SITE_ID_UUID_RE.test(rawSiteId)) {
+    return { siteID: rawSiteId, siteDomain: null, token };
+  }
+
+  // Also accept a Netlify site slug (e.g. "caulong-nct") or URL ("https://caulong-nct.netlify.app")
+  // and resolve it safely against the hardcoded Netlify REST API.
+  let candidate = rawSiteId.toLowerCase();
+  if (/^https?:\/\//i.test(candidate)) {
+    try {
+      const parsed = new URL(candidate);
+      candidate = parsed.hostname.toLowerCase();
+    } catch {
+      return null;
+    }
+  }
+  candidate = candidate.replace(/\/.*$/, '').trim();
+  if (!NETLIFY_SITE_DOMAIN_RE.test(candidate)) {
+    return null;
+  }
+  const siteDomain = candidate.endsWith('.netlify.app') ? candidate : `${candidate}.netlify.app`;
+  return { siteID: null, siteDomain, token };
+}
+
+async function resolveSiteIdFromNetlifyApi(siteDomain: string, token: string): Promise<string> {
+  if (!NETLIFY_SITE_DOMAIN_RE.test(siteDomain)) {
+    throw new Error('400 invalid site domain');
+  }
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 5000);
+  try {
+    // Hardcoded Netlify API origin (never user-supplied host)
+    const res = await fetch(
+      `https://api.netlify.com/api/v1/sites/${encodeURIComponent(siteDomain)}`,
+      {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: 'application/json',
+        },
+        signal: controller.signal,
+      }
+    );
+    if (!res.ok) {
+      throw new Error(`Netlify site lookup failed (${res.status})`);
+    }
+    const data = (await res.json()) as { id?: unknown };
+    if (typeof data.id !== 'string' || !NETLIFY_SITE_ID_UUID_RE.test(data.id)) {
+      throw new Error('400 invalid site ID returned by Netlify API');
+    }
+    return data.id;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function getNetlifyBlobStore(
+  consistency: 'strong' | 'eventual' = 'strong',
+  explicitCreds?: { siteID: string; token: string } | null
+) {
   // Always prefer Netlify's native injected Blobs context when running inside Netlify Functions
   if (hasNativeNetlifyBlobsContext()) {
     return getStore({
@@ -79,12 +144,20 @@ function getNetlifyBlobStore(consistency: 'strong' | 'eventual' = 'strong') {
       consistency,
     });
   }
-  const explicit = getExplicitNetlifyCreds();
-  if (explicit) {
+  if (explicitCreds) {
     return getStore({
       name: NETLIFY_STORE_NAME,
-      siteID: explicit.siteID,
-      token: explicit.token,
+      siteID: explicitCreds.siteID,
+      token: explicitCreds.token,
+      consistency,
+    });
+  }
+  const parsed = parseExternalNetlifyConfig();
+  if (parsed?.siteID) {
+    return getStore({
+      name: NETLIFY_STORE_NAME,
+      siteID: parsed.siteID,
+      token: parsed.token,
       consistency,
     });
   }
@@ -103,6 +176,14 @@ function isConsistencyError(err: unknown): boolean {
   );
 }
 
+function isPermanentNetlifyCredentialError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return (
+    /\b(400|401|403|404)\b/.test(msg) ||
+    /invalid site ID|invalid site domain|unauthorized|forbidden|site not found/i.test(msg)
+  );
+}
+
 export function createFilePersistence(
   dataFile: string = path.resolve(process.cwd(), 'data', 'tournament-store.json')
 ): StorePersistence {
@@ -112,6 +193,7 @@ export function createFilePersistence(
     async load(): Promise<LegacyPersistedFile | null> {
       if (!fs.existsSync(dataFile)) return null;
       const raw = fs.readFileSync(dataFile, 'utf8');
+      if (!raw.trim()) return null;
       return JSON.parse(raw) as LegacyPersistedFile;
     },
     async save(data: PersistedFile): Promise<void> {
@@ -123,23 +205,28 @@ export function createFilePersistence(
         adminCredential: data.adminCredential,
         sessionSecret: data.sessionSecret,
       };
-      const tempPath = `${dataFile}.tmp`;
+      const uniqueSuffix = `${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}`;
+      const tempPath = `${dataFile}.${uniqueSuffix}.tmp`;
       fs.writeFileSync(tempPath, JSON.stringify(payload, null, 2), 'utf8');
       fs.renameSync(tempPath, dataFile);
     },
   };
 }
 
-export function createNetlifyBlobsPersistence(): StorePersistence {
+export function createNetlifyBlobsPersistence(
+  resolveExplicitCreds?: () => Promise<{ siteID: string; token: string } | null>
+): StorePersistence {
   async function readBlob(consistency: 'strong' | 'eventual'): Promise<LegacyPersistedFile | null> {
-    const blobStore = getNetlifyBlobStore(consistency);
-    const raw = await blobStore.get(NETLIFY_BLOB_KEY, { type: 'text' });
+    const creds = resolveExplicitCreds ? await resolveExplicitCreds() : null;
+    const blobStore = getNetlifyBlobStore(consistency, creds);
+    const raw = await blobStore.get(NETLIFY_BLOB_KEY, { type: 'text', consistency });
     if (!raw || typeof raw !== 'string') return null;
     return JSON.parse(raw) as LegacyPersistedFile;
   }
 
   async function writeBlob(data: PersistedFile, consistency: 'strong' | 'eventual'): Promise<void> {
-    const blobStore = getNetlifyBlobStore(consistency);
+    const creds = resolveExplicitCreds ? await resolveExplicitCreds() : null;
+    const blobStore = getNetlifyBlobStore(consistency, creds);
     const payload: PersistedFile = {
       activeTournamentId: data.activeTournamentId,
       tournaments: data.tournaments,
@@ -178,25 +265,63 @@ export function createNetlifyBlobsPersistence(): StorePersistence {
 
 /**
  * Hybrid persistence for non-Netlify Node servers configured with explicit
- * NETLIFY_SITE_ID + NETLIFY_AUTH_TOKEN: syncs with Netlify Blobs when reachable,
- * mirrors locally to ./data/tournament-store.json, and gracefully falls back to
- * local file storage if remote credentials are invalid or unreachable.
+ * NETLIFY_SITE_ID (UUID or site slug/URL) + NETLIFY_AUTH_TOKEN:
+ * - Syncs strongly across containers via Netlify Blobs (reloadPerRequest = true)
+ * - Mirrors data locally to ./data/tournament-store.json
+ * - Cleanly disables remote retries if credentials are permanently rejected (400/401/403/404)
  */
-function createHybridExternalNetlifyPersistence(): StorePersistence {
-  const remote = createNetlifyBlobsPersistence();
+function createHybridExternalNetlifyPersistence(
+  config: ParsedExternalNetlifyConfig
+): StorePersistence {
   const local = createFilePersistence();
+  let resolvedSiteId: string | null = config.siteID;
+  let resolvePromise: Promise<string> | null = null;
+  let remoteDisabled = false;
   let remoteRetryAfterMs = 0;
   let loggedRemoteFailure = false;
 
-  const canTryRemote = () => Date.now() >= remoteRetryAfterMs;
+  const resolveCreds = async (): Promise<{ siteID: string; token: string }> => {
+    if (resolvedSiteId) {
+      return { siteID: resolvedSiteId, token: config.token };
+    }
+    if (!config.siteDomain) {
+      throw new Error('400 invalid site ID');
+    }
+    if (!resolvePromise) {
+      resolvePromise = resolveSiteIdFromNetlifyApi(config.siteDomain, config.token)
+        .then((id) => {
+          resolvedSiteId = id;
+          return id;
+        })
+        .catch((err) => {
+          resolvePromise = null;
+          throw err;
+        });
+    }
+    const id = await resolvePromise;
+    return { siteID: id, token: config.token };
+  };
 
-  const markRemoteFailure = (op: string, err: unknown) => {
-    remoteRetryAfterMs = Date.now() + 60_000;
+  const remote = createNetlifyBlobsPersistence(resolveCreds);
+
+  const canTryRemote = () => !remoteDisabled && Date.now() >= remoteRetryAfterMs;
+
+  const markRemoteFailure = (err: unknown) => {
+    if (isPermanentNetlifyCredentialError(err)) {
+      remoteDisabled = true;
+      if (!loggedRemoteFailure) {
+        loggedRemoteFailure = true;
+        console.log(
+          '[persistence] External Netlify Blobs credentials rejected outside Netlify runtime; using local file storage.'
+        );
+      }
+      return;
+    }
+    remoteRetryAfterMs = Date.now() + 10_000;
     if (!loggedRemoteFailure) {
       loggedRemoteFailure = true;
-      const msg = err instanceof Error ? err.message : String(err);
-      console.warn(
-        `[persistence] Netlify Blobs ${op} failed outside Netlify runtime (${msg}); falling back to local file store.`
+      console.log(
+        '[persistence] External Netlify Blobs temporarily unreachable outside Netlify runtime.'
       );
     }
   };
@@ -207,17 +332,33 @@ function createHybridExternalNetlifyPersistence(): StorePersistence {
   };
 
   return {
-    mode: 'file',
-    reloadPerRequest: false,
+    get mode(): 'file' | 'netlify-blobs' {
+      return remoteDisabled ? 'file' : 'netlify-blobs';
+    },
+    get reloadPerRequest(): boolean {
+      return !remoteDisabled;
+    },
     async load(): Promise<LegacyPersistedFile | null> {
       if (canTryRemote()) {
         try {
           const remoteData = await remote.load();
           markRemoteHealthy();
           if (remoteData) {
+            if (Array.isArray(remoteData.tournaments) && remoteData.tournaments.length > 0) {
+              try {
+                await local.save({
+                  activeTournamentId: remoteData.activeTournamentId || remoteData.tournaments[0].id,
+                  tournaments: remoteData.tournaments,
+                  adminCredential: remoteData.adminCredential ?? null,
+                  sessionSecret: remoteData.sessionSecret,
+                });
+              } catch {
+                // Best-effort local mirror only
+              }
+            }
             return remoteData;
           }
-          // Remote store is empty — seed it from existing local file if present
+          // Remote store is genuinely empty — seed it from existing local file if present
           const localData = await local.load();
           if (localData && Array.isArray(localData.tournaments) && localData.tournaments.length > 0) {
             try {
@@ -228,41 +369,75 @@ function createHybridExternalNetlifyPersistence(): StorePersistence {
                 sessionSecret: localData.sessionSecret,
               });
             } catch (syncErr) {
-              markRemoteFailure('initial seed sync', syncErr);
+              markRemoteFailure(syncErr);
             }
           }
           return localData;
         } catch (err) {
-          markRemoteFailure('load', err);
+          markRemoteFailure(err);
+          if (!remoteDisabled) {
+            // Transient network error while remote sync is active: fall back to local mirror on read
+            // only if local mirror exists; otherwise propagate error so we don't overwrite cloud data
+            const fallback = await local.load();
+            if (fallback) return fallback;
+            throw err;
+          }
         }
       }
       return local.load();
     },
     async save(data: PersistedFile): Promise<void> {
-      // Always persist locally first so writes never fail in local/preview environments
-      await local.save(data);
-      if (canTryRemote()) {
+      if (!remoteDisabled) {
         try {
           await remote.save(data);
           markRemoteHealthy();
+          try {
+            await local.save(data);
+          } catch {
+            // Best-effort local mirror
+          }
+          return;
         } catch (err) {
-          markRemoteFailure('save', err);
+          if (isPermanentNetlifyCredentialError(err)) {
+            markRemoteFailure(err);
+            // Fall through to local file storage when credentials are permanently invalid
+          } else {
+            // Transient error: retry once after a short delay before failing the write
+            await new Promise((r) => setTimeout(r, 300));
+            try {
+              await remote.save(data);
+              markRemoteHealthy();
+              try {
+                await local.save(data);
+              } catch {
+                // Best-effort local mirror
+              }
+              return;
+            } catch (retryErr) {
+              markRemoteFailure(retryErr);
+              if (!remoteDisabled) {
+                throw retryErr;
+              }
+            }
+          }
         }
       }
+      await local.save(data);
     },
   };
 }
 
 export function isNetlifyBlobsConfigured(): boolean {
-  return isNetlifyServerlessRuntime() || Boolean(getExplicitNetlifyCreds());
+  return isNetlifyServerlessRuntime() || Boolean(parseExternalNetlifyConfig());
 }
 
 export function createAutoPersistence(): StorePersistence {
   if (isNetlifyServerlessRuntime()) {
     return createNetlifyBlobsPersistence();
   }
-  if (getExplicitNetlifyCreds()) {
-    return createHybridExternalNetlifyPersistence();
+  const externalConfig = parseExternalNetlifyConfig();
+  if (externalConfig) {
+    return createHybridExternalNetlifyPersistence(externalConfig);
   }
   return createFilePersistence();
 }

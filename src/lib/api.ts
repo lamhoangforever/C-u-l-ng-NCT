@@ -19,7 +19,18 @@ export interface SyncStatusResponse {
   activeTournamentId: string;
   tournamentsCount: number;
   latestNotificationId: string | null;
+  syncVersion?: string;
   storageMode: 'file' | 'netlify-blobs';
+}
+
+export class ApiError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
 }
 
 async function requestJson<T>(
@@ -27,9 +38,14 @@ async function requestJson<T>(
   options: RequestInit = {},
   token?: string | null
 ): Promise<T> {
+  const method = (options.method || 'GET').toUpperCase();
   const headers: Record<string, string> = {
     ...(options.headers as Record<string, string> | undefined),
   };
+  if (method === 'GET' || method === 'HEAD') {
+    if (!headers['Cache-Control']) headers['Cache-Control'] = 'no-cache';
+    if (!headers['Pragma']) headers['Pragma'] = 'no-cache';
+  }
   if (options.body && !headers['Content-Type']) {
     headers['Content-Type'] = 'application/json';
   }
@@ -61,7 +77,7 @@ async function requestJson<T>(
       typeof (data as { error?: unknown }).error === 'string'
         ? (data as { error: string }).error
         : `Lỗi máy chủ (${res.status})`;
-    throw new Error(msg);
+    throw new ApiError(msg, res.status);
   }
 
   if (!contentType.includes('application/json') || data === null || typeof data !== 'object') {
@@ -157,9 +173,22 @@ export const api = {
     category: Category,
     athleteId: string,
     token: string | null,
-    allowedPartnerTiers?: SkillTier[]
-  ) =>
-    requestJson<{
+    allowedPartnerTiers?: SkillTier[],
+    preferredGroupCount?: number
+  ) => {
+    const body: Record<string, unknown> = {};
+    if (allowedPartnerTiers && allowedPartnerTiers.length > 0) {
+      body.allowedPartnerTiers = allowedPartnerTiers;
+    }
+    if (
+      typeof preferredGroupCount === 'number' &&
+      Number.isInteger(preferredGroupCount) &&
+      preferredGroupCount >= 1 &&
+      preferredGroupCount <= 4
+    ) {
+      body.preferredGroupCount = preferredGroupCount;
+    }
+    return requestJson<{
       newPair: Pair;
       createdMatches: Match[];
       state: TournamentState;
@@ -167,17 +196,27 @@ export const api = {
       `/api/draw/${encodeURIComponent(category)}/athlete/${encodeURIComponent(athleteId)}`,
       {
         method: 'POST',
-        body: JSON.stringify(
-          allowedPartnerTiers && allowedPartnerTiers.length > 0 ? { allowedPartnerTiers } : {}
-        ),
+        body: JSON.stringify(body),
       },
       token
-    ),
+    );
+  },
 
   resetCategoryDraw: (category: Category, token: string | null) =>
     requestJson<{ state: TournamentState }>(
       `/api/draw/${encodeURIComponent(category)}/reset`,
       { method: 'POST' },
+      token
+    ),
+
+  rebalanceCategoryGroups: (category: Category, groupCount: number, token: string | null) =>
+    requestJson<{
+      groupLetters: string[];
+      groupSummaries: Array<{ groupId: string; pairCount: number; tierSummary: string }>;
+      state: TournamentState;
+    }>(
+      `/api/draw/${encodeURIComponent(category)}/rebalance-groups`,
+      { method: 'POST', body: JSON.stringify({ groupCount }) },
       token
     ),
 

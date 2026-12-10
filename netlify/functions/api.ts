@@ -61,10 +61,32 @@ export default async function handler(req: Request, context: unknown): Promise<R
   };
 
   const fn = getHandler();
-  const result = (await fn(
-    lambdaEvent as Parameters<ServerlessHandler>[0],
-    (context ?? {}) as Parameters<ServerlessHandler>[1]
-  )) as LambdaResult;
+  let result: LambdaResult;
+  try {
+    result = (await fn(
+      lambdaEvent as Parameters<ServerlessHandler>[0],
+      (context ?? {}) as Parameters<ServerlessHandler>[1]
+    )) as LambdaResult;
+  } catch (err) {
+    console.error('Netlify function error:', err);
+    return new Response(
+      JSON.stringify({
+        error: 'Không thể lưu hoặc đồng bộ dữ liệu lúc này. Vui lòng thử lại.',
+      }),
+      {
+        status: 500,
+        headers: {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': 'no-store, no-cache, must-revalidate, proxy-revalidate',
+          'CDN-Cache-Control': 'no-store',
+          'Netlify-CDN-Cache-Control': 'no-store',
+          'Surrogate-Control': 'no-store',
+          Pragma: 'no-cache',
+          Expires: '0',
+        },
+      }
+    );
+  }
 
   const resHeaders = new Headers();
   if (result.headers) {
@@ -82,6 +104,14 @@ export default async function handler(req: Request, context: unknown): Promise<R
       }
     }
   }
+
+  // Strictly prevent Netlify Edge CDN or proxies from caching any /api/* response
+  resHeaders.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  resHeaders.set('CDN-Cache-Control', 'no-store');
+  resHeaders.set('Netlify-CDN-Cache-Control', 'no-store');
+  resHeaders.set('Surrogate-Control', 'no-store');
+  resHeaders.set('Pragma', 'no-cache');
+  resHeaders.set('Expires', '0');
 
   const status = typeof result.statusCode === 'number' ? result.statusCode : 200;
   if (status === 204 || status === 304) {

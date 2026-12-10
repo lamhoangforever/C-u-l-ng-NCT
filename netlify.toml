@@ -7,6 +7,15 @@
   node_bundler = "esbuild"
   included_files = ["src/lib/**", "src/types.ts"]
 
+[[headers]]
+  for = "/api/*"
+  [headers.values]
+    Cache-Control = "no-store, no-cache, must-revalidate, proxy-revalidate"
+    CDN-Cache-Control = "no-store"
+    Netlify-CDN-Cache-Control = "no-store"
+    Surrogate-Control = "no-store"
+    Pragma = "no-cache"
+
 [[redirects]]
   from = "/*"
   to = "/index.html"

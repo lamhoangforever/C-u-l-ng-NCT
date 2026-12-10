@@ -3,6 +3,7 @@ import {
   ChevronDown,
   ChevronUp,
   Dices,
+  LayoutGrid,
   Loader2,
   Pencil,
   Plus,
@@ -28,8 +29,10 @@ import type {
 import { CATEGORY_LABELS } from '../types';
 import {
   canAthletePlayCategory,
+  computeFinalRoundRobinStandings,
   computeGroupStandings,
   createDefaultTierPartnerMap,
+  formatGroupTierSummary,
   formatPairingRuleLabel,
   partitionXdSlots,
   resolveAthleteTier,
@@ -66,6 +69,10 @@ interface GroupsViewProps {
     allowedTiers?: SkillTier[]
   ) => Promise<DrawResult>;
   onResetCategoryDraw: (category: Category) => Promise<void>;
+  onRebalanceGroups: (
+    category: Category,
+    groupCount: number
+  ) => Promise<Array<{ groupId: string; pairCount: number; tierSummary: string }>>;
   onGenerateKnockout: (category: Category) => Promise<void>;
   onSpeakCategoryDraw: (category: Category, pairs: Pair[]) => void;
   onSpeakMatch: (match: Match) => void;
@@ -97,6 +104,7 @@ export function GroupsView({
   onSelectAthleteForDraw,
   onGenerateDraw,
   onResetCategoryDraw,
+  onRebalanceGroups,
   onGenerateKnockout,
   onSpeakCategoryDraw,
   onSpeakMatch,
@@ -110,7 +118,7 @@ export function GroupsView({
 }: GroupsViewProps) {
   const [category, setCategory] = useState<Category>('MD');
   const [pairingMode, setPairingMode] = useState<PairingMode>('tier_balanced');
-  const [groupCount, setGroupCount] = useState<number>(2);
+  const [pendingGroupCount, setPendingGroupCount] = useState<Partial<Record<Category, number>>>({});
   const [shuffleWithinBand, setShuffleWithinBand] = useState<boolean>(true);
   const [showTierRuleMatrix, setShowTierRuleMatrix] = useState(false);
   const [savingTierConfig, setSavingTierConfig] = useState(false);
@@ -131,11 +139,13 @@ export function GroupsView({
     return {
       allowedTiers: [...TIER_ORDER],
       tierPartnerMap: createDefaultTierPartnerMap(),
+      groupCount: 2,
     };
   }, [state.categoryDrawConfig, category]);
 
   const selectedTiers = categoryConfig.allowedTiers;
   const tierPartnerMap = categoryConfig.tierPartnerMap;
+  const groupCount = pendingGroupCount[category] ?? categoryConfig.groupCount ?? 2;
 
   const catPairs = useMemo(
     () => state.pairs.filter((p) => p.category === category),
@@ -149,10 +159,37 @@ export function GroupsView({
 
   const groupKeys = Object.keys(standings).sort();
 
+  const playoffMatches = useMemo(
+    () =>
+      state.matches
+        .filter((m) => m.category === category && m.stage === 'playoff')
+        .sort((a, b) => a.order - b.order),
+    [state.matches, category]
+  );
+
+  const finalRoundRobinMatches = useMemo(
+    () =>
+      state.matches
+        .filter((m) => m.category === category && m.stage === 'final_round_robin')
+        .sort((a, b) => a.order - b.order),
+    [state.matches, category]
+  );
+
+  const finalRoundRobinStandings = useMemo(
+    () => computeFinalRoundRobinStandings(state.pairs, state.matches, category),
+    [state.pairs, state.matches, category]
+  );
+
   const knockoutMatches = useMemo(
     () =>
       state.matches
-        .filter((m) => m.category === category && m.stage !== 'group')
+        .filter(
+          (m) =>
+            m.category === category &&
+            m.stage !== 'group' &&
+            m.stage !== 'playoff' &&
+            m.stage !== 'final_round_robin'
+        )
         .sort((a, b) => a.order - b.order),
     [state.matches, category]
   );
@@ -240,6 +277,24 @@ export function GroupsView({
       setError(err instanceof Error ? err.message : 'Không thể lưu thiết lập trình bốc thăm.');
     } finally {
       setSavingTierConfig(false);
+    }
+  }
+
+  async function handleGroupCountChange(nextVal: number) {
+    if (!Number.isInteger(nextVal) || nextVal < 1 || nextVal > 4) return;
+    setPendingGroupCount((prev) => ({ ...prev, [category]: nextVal }));
+    if (!isAdmin) return;
+    setError(null);
+    try {
+      await onUpdateCategoryDrawConfig(category, { groupCount: nextVal });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Không thể lưu số bảng chia.');
+    } finally {
+      setPendingGroupCount((prev) => {
+        const next = { ...prev };
+        delete next[category];
+        return next;
+      });
     }
   }
 
@@ -359,9 +414,42 @@ export function GroupsView({
     setFeedback(null);
     try {
       await onGenerateKnockout(category);
-      setFeedback(`Đã tạo lịch vòng loại trực tiếp cho ${CATEGORY_LABELS[category]} theo BXH hiện tại.`);
+      if (groupKeys.length === 3) {
+        setFeedback(
+          `Đã tạo 3 trận loại chéo (1A–2B, 1B–2C, 1C–2A) cho ${CATEGORY_LABELS[category]}. Sau khi xong 3 trận này, hệ thống sẽ tự động xếp Vòng tròn Chung kết cho 3 đội thắng để chọn Nhất, Nhì và Ba.`
+        );
+      } else {
+        setFeedback(
+          `Đã tạo lịch vòng loại trực tiếp cho ${CATEGORY_LABELS[category]} theo BXH hiện tại.`
+        );
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Không thể tạo vòng loại trực tiếp.');
+      setError(
+        err instanceof Error
+          ? err.message
+          : groupKeys.length === 3
+            ? 'Không thể tạo Vòng tròn Chung kết.'
+            : 'Không thể tạo vòng loại trực tiếp.'
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleRebalanceGroups() {
+    setBusy(true);
+    setError(null);
+    setFeedback(null);
+    try {
+      const summaries = await onRebalanceGroups(category, groupCount);
+      const text = summaries
+        .map((s) => `Bảng ${s.groupId} (${s.tierSummary})`)
+        .join(' · ');
+      setFeedback(
+        `Đã tự động chia bảng cân bằng trình cho ${CATEGORY_LABELS[category]}: ${text}.`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Không thể chia bảng cân bằng trình.');
     } finally {
       setBusy(false);
     }
@@ -730,7 +818,7 @@ export function GroupsView({
                 <select
                   id="group-count-select"
                   value={groupCount}
-                  onChange={(e) => setGroupCount(Number(e.target.value))}
+                  onChange={(e) => void handleGroupCountChange(Number(e.target.value))}
                   className="h-10 px-3 rounded-xl border border-slate-200 bg-slate-50 text-sm font-semibold text-slate-800 focus:border-[#0E7C5B] focus:outline-none"
                 >
                   <option value={1}>1 bảng (vòng tròn)</option>
@@ -792,9 +880,9 @@ export function GroupsView({
                       type="button"
                       disabled={busy}
                       onClick={() => setConfirmAction('reset')}
-                      className="min-h-[44px] px-4 py-2 rounded-xl border border-slate-200 hover:bg-slate-50 text-slate-800 text-sm font-semibold flex items-center gap-2 transition-colors whitespace-nowrap"
+                      className="min-h-[44px] px-4 py-2 rounded-xl border border-slate-200 hover:bg-slate-50 text-slate-800 text-sm font-semibold flex items-center gap-2 transition-colors text-left"
                     >
-                      <RotateCcw className="w-4 h-4 text-amber-700" />
+                      <RotateCcw className="w-4 h-4 text-amber-700 shrink-0" />
                       <span>Xóa cặp để bốc thăm từng VĐV</span>
                     </button>
                   )}
@@ -803,11 +891,27 @@ export function GroupsView({
                     <button
                       type="button"
                       disabled={busy}
-                      onClick={handleKnockout}
-                      className="min-h-[44px] px-4 py-2 rounded-xl border border-slate-200 hover:bg-slate-50 text-slate-800 text-sm font-semibold flex items-center gap-2 transition-colors whitespace-nowrap"
+                      onClick={handleRebalanceGroups}
+                      className="min-h-[44px] px-4 py-2 rounded-xl border border-[#0E7C5B]/40 bg-white hover:bg-emerald-50/60 text-slate-900 text-sm font-semibold flex items-center gap-2 transition-colors whitespace-nowrap"
                     >
-                      <Trophy className="w-4 h-4 text-[#0E7C5B]" />
-                      <span>Tạo Bán kết / Chung kết</span>
+                      <LayoutGrid className="w-4 h-4 text-[#0E7C5B]" />
+                      <span>Chia bảng cân bằng trình</span>
+                    </button>
+                  )}
+
+                  {catPairs.length >= 2 && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={handleKnockout}
+                      className="min-h-[44px] px-4 py-2 rounded-xl border border-slate-200 hover:bg-slate-50 text-slate-800 text-sm font-semibold flex items-center gap-2 transition-colors text-left"
+                    >
+                      <Trophy className="w-4 h-4 text-[#0E7C5B] shrink-0" />
+                      <span>
+                        {groupKeys.length === 3
+                          ? 'Tạo Loại chéo & CK vòng tròn'
+                          : 'Tạo Bán kết / Chung kết'}
+                      </span>
                     </button>
                   )}
                 </>
@@ -931,6 +1035,8 @@ export function GroupsView({
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
           {groupKeys.map((gKey) => {
             const rows = standings[gKey];
+            const groupPairs = catPairs.filter((p) => p.groupId === gKey);
+            const tierSummary = formatGroupTierSummary(groupPairs);
             const groupAvg =
               rows.length > 0
                 ? (rows.reduce((s, r) => s + r.combinedSkill, 0) / rows.length).toFixed(1)
@@ -941,8 +1047,15 @@ export function GroupsView({
                 key={gKey}
                 className="bg-white rounded-2xl border border-slate-200/80 overflow-hidden"
               >
-                <div className="px-4 md:px-5 py-3.5 border-b border-slate-100 flex items-center justify-between">
-                  <h3 className="text-base font-bold text-slate-900">Bảng {gKey}</h3>
+                <div className="px-4 md:px-5 py-3.5 border-b border-slate-100 flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-base font-bold text-slate-900">Bảng {gKey}</h3>
+                    {tierSummary && (
+                      <p className="text-[11px] font-mono text-[#0E7C5B] font-semibold mt-0.5 tabular-nums">
+                        Trình: {tierSummary}
+                      </p>
+                    )}
+                  </div>
                   <span className="text-xs text-slate-500 font-mono tabular-nums">
                     {rows.length} cặp · TB {groupAvg}
                   </span>
@@ -1003,6 +1116,160 @@ export function GroupsView({
             );
           })}
         </div>
+      )}
+
+      {/* 3-Group Cross-Playoff stage (1A vs 2B, 1B vs 2C, 1C vs 2A -> 3 winners) */}
+      {playoffMatches.length > 0 && (
+        <section className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-base font-bold text-slate-900">
+                Vòng loại chéo 3 bảng · {CATEGORY_LABELS[category]}
+              </h3>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Nhất A – Nhì B · Nhất B – Nhì C · Nhất C – Nhì A (3 đội thắng vào Vòng tròn Chung kết)
+              </p>
+            </div>
+            <span className="text-xs font-mono font-semibold text-[#0E7C5B] tabular-nums">
+              {playoffMatches.filter((m) => m.status === 'completed').length}/
+              {playoffMatches.length} trận đã đấu
+            </span>
+          </div>
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-3.5">
+            {playoffMatches.map((m) => (
+              <MatchCard
+                key={m.id}
+                match={m}
+                qualifyingFormat={state.qualifyingFormat}
+                finalFormat={state.finalFormat}
+                isAdmin={isAdmin}
+                speakingId={speakingId}
+                loadingSpeechId={loadingSpeechId}
+                onSpeakMatch={onSpeakMatch}
+                onEditScore={onEditScore}
+                onEditSchedule={onEditSchedule}
+              />
+            ))}
+          </div>
+          {finalRoundRobinMatches.length === 0 && (
+            <p className="text-xs text-slate-500 bg-slate-50 border border-slate-200/80 rounded-xl px-3.5 py-2.5">
+              Khi nhập xong tỉ số cả 3 trận loại chéo, hệ thống sẽ tự động tạo 3 trận Vòng tròn Chung kết cho 3 đội thắng để tính điểm chọn Nhất, Nhì và Ba.
+            </p>
+          )}
+        </section>
+      )}
+
+      {/* 3-Group Final Round-Robin stage (3 cross-playoff winners play round-robin for 1st, 2nd, 3rd) */}
+      {finalRoundRobinMatches.length > 0 && (
+        <section className="space-y-4">
+          <div className="bg-white rounded-2xl border border-amber-200/90 overflow-hidden">
+            <div className="px-4 md:px-5 py-3.5 bg-amber-50/70 border-b border-amber-200/70 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
+                  <Trophy className="w-4 h-4 text-amber-600 shrink-0" />
+                  <span>Vòng tròn Chung kết 3 đội · {CATEGORY_LABELS[category]}</span>
+                </h3>
+                <p className="text-xs text-slate-600 mt-0.5">
+                  3 đội thắng vòng loại chéo (1A–2B, 1B–2C, 1C–2A) đấu vòng tròn tính điểm chọn Nhất, Nhì và Ba
+                </p>
+              </div>
+              <span className="text-xs font-mono font-semibold text-amber-800 tabular-nums">
+                {finalRoundRobinMatches.filter((m) => m.status === 'completed').length}/
+                {finalRoundRobinMatches.length} trận đã đấu
+              </span>
+            </div>
+
+            {finalRoundRobinStandings.length > 0 && (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="text-[11px] font-medium text-slate-400 border-b border-slate-100">
+                      <th className="py-2.5 pl-4 pr-2 w-16">Hạng</th>
+                      <th className="py-2.5 pr-2">Cặp đấu</th>
+                      <th className="py-2.5 px-2 text-center">Trận</th>
+                      <th className="py-2.5 px-2 text-center">T–B</th>
+                      <th className="py-2.5 px-2 text-center">HS Ván</th>
+                      <th className="py-2.5 px-2 text-center">HS Điểm</th>
+                      <th className="py-2.5 pl-2 pr-4 text-right">Điểm</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 text-sm">
+                    {finalRoundRobinStandings.map((row, idx) => {
+                      const setDiff = row.setsWon - row.setsLost;
+                      const ptDiff = row.pointsFor - row.pointsAgainst;
+                      const rankLabel =
+                        idx === 0 ? 'Nhất' : idx === 1 ? 'Nhì' : idx === 2 ? 'Ba' : `#${idx + 1}`;
+                      const rowBg =
+                        idx === 0
+                          ? 'bg-amber-50/70'
+                          : idx === 1
+                            ? 'bg-slate-50/80'
+                            : idx === 2
+                              ? 'bg-orange-50/40'
+                              : '';
+                      const rankColor =
+                        idx === 0
+                          ? 'text-amber-700'
+                          : idx === 1
+                            ? 'text-slate-700'
+                            : idx === 2
+                              ? 'text-orange-700'
+                              : 'text-slate-400';
+
+                      return (
+                        <tr key={row.pairId} className={rowBg}>
+                          <td className="py-3 pl-4 pr-2 font-mono text-xs font-bold whitespace-nowrap">
+                            <span className={rankColor}>{rankLabel}</span>
+                          </td>
+                          <td className="py-3 pr-2">
+                            <div className="font-semibold text-slate-900 leading-snug">
+                              {row.pairName}
+                            </div>
+                            <div className="text-[11px] text-slate-400 font-mono mt-0.5">
+                              Từ Bảng {row.groupId}
+                            </div>
+                          </td>
+                          <td className="py-3 px-2 text-center font-mono text-xs tabular-nums text-slate-600">
+                            {row.played}
+                          </td>
+                          <td className="py-3 px-2 text-center font-mono text-xs tabular-nums text-slate-700 whitespace-nowrap">
+                            {row.won}–{row.lost}
+                          </td>
+                          <td className="py-3 px-2 text-center font-mono text-xs tabular-nums text-slate-600">
+                            {setDiff > 0 ? `+${setDiff}` : setDiff}
+                          </td>
+                          <td className="py-3 px-2 text-center font-mono text-xs tabular-nums text-slate-600">
+                            {ptDiff > 0 ? `+${ptDiff}` : ptDiff}
+                          </td>
+                          <td className="py-3 pl-2 pr-4 text-right font-mono text-sm font-bold tabular-nums text-slate-900">
+                            {row.matchPoints}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-3.5">
+            {finalRoundRobinMatches.map((m) => (
+              <MatchCard
+                key={m.id}
+                match={m}
+                qualifyingFormat={state.qualifyingFormat}
+                finalFormat={state.finalFormat}
+                isAdmin={isAdmin}
+                speakingId={speakingId}
+                loadingSpeechId={loadingSpeechId}
+                onSpeakMatch={onSpeakMatch}
+                onEditScore={onEditScore}
+                onEditSchedule={onEditSchedule}
+              />
+            ))}
+          </div>
+        </section>
       )}
 
       {/* Knockout matches if created */}

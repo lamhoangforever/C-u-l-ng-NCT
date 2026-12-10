@@ -207,7 +207,7 @@ export function TournamentPosterModal({
                 {(
                   [
                     [showGroups, setShowGroups, 'Bảng chia cặp & BXH'],
-                    [showBracket, setShowBracket, 'Sơ đồ nhánh (Bán kết – Chung kết)'],
+                    [showBracket, setShowBracket, 'Vòng Chung kết (Nhánh / Vòng tròn 3 bảng)'],
                     [showSchedule, setShowSchedule, 'Lịch thi đấu trên sân'],
                     [
                       blankScoresForWall,

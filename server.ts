@@ -57,6 +57,7 @@ import {
   formatPairingRuleLabel,
   generateCategoryDraw,
   generateKnockoutMatches,
+  generateThreeTeamFinalRoundRobin,
   getDefaultStartDate,
   getEffectiveMatchFormat,
   getSetCapPoints,
@@ -67,6 +68,7 @@ import {
   isValidTimeString,
   normalizeCategoryDrawConfig,
   performMemberRandomDraw,
+  rebalanceCategoryGroups,
   resolveAthleteTier,
   skillToTier,
   TIER_ORDER,
@@ -168,6 +170,7 @@ const ENV_SESSION_SECRET = (() => {
 
 function createDefaultPersistedFile(): PersistedFile {
   const seed = createSeedTournamentState();
+  seed.id = 'trn_seed_default';
   return {
     activeTournamentId: seed.id,
     tournaments: [seed],
@@ -519,31 +522,44 @@ function createApiAppWithLifecycle(
   persistence: StorePersistence = createAutoPersistence()
 ): ApiAppInstance {
   const app = express();
+  app.set('etag', false);
+  app.disable('x-powered-by');
   const sseClients = new Set<Response>();
   const revokedTokenIds = new Set<string>();
 
   let rawStore: PersistedFile = createDefaultPersistedFile();
   let storeLoaded = false;
+  let writeLockChain: Promise<void> = Promise.resolve();
+
+  function acquireWriteLock(): Promise<() => void> {
+    let release!: () => void;
+    const nextGate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const prev = writeLockChain;
+    writeLockChain = prev.then(() => nextGate);
+    return prev.then(() => release);
+  }
 
   async function saveStore(data: PersistedFile): Promise<void> {
     await persistence.save(data);
   }
 
-  async function ensureStoreLoaded(forceReload = false): Promise<void> {
+  async function ensureStoreLoaded(forceReload = false, forWrite = false): Promise<void> {
     if (!forceReload && storeLoaded) return;
     try {
       const parsed = await persistence.load();
-      const { file, needsSave } = hydratePersistedStore(parsed);
+      const { file } = hydratePersistedStore(parsed);
       rawStore = file;
       storeLoaded = true;
-      if (needsSave) {
-        await saveStore(rawStore);
-      }
     } catch (err) {
       console.error('Could not load tournament store from persistence:', err);
-      if (!storeLoaded) {
-        rawStore = createDefaultPersistedFile();
-        storeLoaded = true;
+      if (forWrite || !storeLoaded) {
+        const storageErr = new Error(
+          'Không thể kết nối kho lưu trữ dữ liệu lúc này. Vui lòng thử lại sau giây lát.'
+        ) as Error & { statusCode?: number };
+        storageErr.statusCode = 503;
+        throw storageErr;
       }
     }
   }
@@ -758,27 +774,69 @@ function createApiAppWithLifecycle(
     next();
   });
 
-  app.use(express.json({ limit: '256kb' }));
+  app.use(express.json({ limit: '2mb' }));
 
-  // Prevent CDN/browser caching on API endpoints and hydrate latest store state
+  // Prevent CDN/browser caching on API endpoints, serialize mutations, and hydrate latest store state
   app.use(
     '/api',
-    asyncHandler(async (_req, res, next) => {
+    asyncHandler(async (req, res, next) => {
       res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+      res.setHeader('CDN-Cache-Control', 'no-store');
+      res.setHeader('Netlify-CDN-Cache-Control', 'no-store');
+      res.setHeader('Surrogate-Control', 'no-store');
       res.setHeader('Pragma', 'no-cache');
       res.setHeader('Expires', '0');
-      await ensureStoreLoaded(persistence.reloadPerRequest);
+      res.setHeader('Vary', 'Authorization');
+
+      const method = req.method.toUpperCase();
+      const isReadOnlyMethod = method === 'GET' || method === 'HEAD' || method === 'OPTIONS';
+      const isStatelessPost =
+        method === 'POST' &&
+        (req.path === '/tts' || req.path === '/auth/login' || req.path === '/auth/logout');
+      const isMutation = !isReadOnlyMethod && !isStatelessPost;
+
+      if (isMutation) {
+        const release = await acquireWriteLock();
+        let released = false;
+        const releaseOnce = () => {
+          if (released) return;
+          released = true;
+          release();
+        };
+        res.once('finish', releaseOnce);
+        res.once('close', releaseOnce);
+        try {
+          await ensureStoreLoaded(persistence.reloadPerRequest, true);
+        } catch (err) {
+          releaseOnce();
+          throw err;
+        }
+        next();
+        return;
+      }
+
+      await ensureStoreLoaded(persistence.reloadPerRequest, false);
       next();
     })
   );
 
-  // Lightweight sync metadata endpoint for cross-device live sync on Netlify
+  function computeSyncVersion(): string {
+    const parts = store.tournaments
+      .map((t) => `${t.id}:${t.status}:${t.updatedAt}`)
+      .sort()
+      .join('|');
+    const latestNotif = store.state.notifications[0]?.id ?? '';
+    return `${store.activeTournamentId}#${store.tournaments.length}#${latestNotif}#${parts}`;
+  }
+
+  // Lightweight sync metadata endpoint for cross-device live sync
   app.get('/api/sync', (_req, res) => {
     res.json({
       updatedAt: store.state.updatedAt,
       activeTournamentId: store.activeTournamentId,
       tournamentsCount: store.tournaments.length,
       latestNotificationId: store.state.notifications[0]?.id ?? null,
+      syncVersion: computeSyncVersion(),
       storageMode: persistence.mode,
     });
   });
@@ -1041,6 +1099,7 @@ function createApiAppWithLifecycle(
       return;
     }
     store.activeTournamentId = target.id;
+    target.updatedAt = new Date().toISOString();
     await saveStore(rawStore);
     broadcastState('state', store.state);
     broadcastState('tournaments', getTournamentsPayload());
@@ -1121,6 +1180,7 @@ function createApiAppWithLifecycle(
       if (store.activeTournamentId === id) {
         store.activeTournamentId = store.tournaments[0].id;
       }
+      store.state.updatedAt = new Date().toISOString();
       await saveStore(rawStore);
       broadcastState('state', store.state);
       broadcastState('tournaments', getTournamentsPayload());
@@ -1288,10 +1348,20 @@ function createApiAppWithLifecycle(
     const allowedPartnerTiers =
       parseTierArray(req.body?.allowedPartnerTiers) ?? configuredPartnerTiers;
 
+    const rawPreferredGroupCount =
+      req.body?.preferredGroupCount ??
+      store.state.categoryDrawConfig?.[category]?.groupCount;
+    const parsedGroupCount = Number(rawPreferredGroupCount);
+    const preferredGroupCount =
+      Number.isInteger(parsedGroupCount) && parsedGroupCount >= 1 && parsedGroupCount <= 4
+        ? parsedGroupCount
+        : undefined;
+
     const result = performMemberRandomDraw({
       state: store.state,
       athleteId,
       category,
+      preferredGroupCount,
       allowedPartnerTiers,
     });
 
@@ -1399,7 +1469,14 @@ function createApiAppWithLifecycle(
     if (body.categoryDrawConfig && typeof body.categoryDrawConfig === 'object') {
       const incoming = body.categoryDrawConfig as Record<string, unknown>;
       const current = normalizeCategoryDrawConfig(store.state.categoryDrawConfig);
-      const merged: Record<Category, { allowedTiers?: SkillTier[]; tierPartnerMap?: Record<SkillTier, SkillTier[]> }> = {
+      const merged: Record<
+        Category,
+        {
+          allowedTiers?: SkillTier[];
+          tierPartnerMap?: Record<SkillTier, SkillTier[]>;
+          groupCount?: number;
+        }
+      > = {
         MD: { ...current.MD },
         WD: { ...current.WD },
         XD: { ...current.XD },
@@ -1422,6 +1499,12 @@ function createApiAppWithLifecycle(
             }
           }
           merged[cat].tierPartnerMap = nextMap;
+        }
+        if (obj.groupCount !== undefined) {
+          const gc = Number(obj.groupCount);
+          if (Number.isInteger(gc) && gc >= 1 && gc <= 4) {
+            merged[cat].groupCount = gc;
+          }
         }
       }
       store.state.categoryDrawConfig = normalizeCategoryDrawConfig(merged);
@@ -2051,6 +2134,61 @@ function createApiAppWithLifecycle(
     })
   );
 
+  // Admin auto-divides already-drawn pairs across groups so each group has equal per-tier athlete counts
+  app.post(
+    '/api/draw/:category/rebalance-groups',
+    requireAdmin,
+    asyncHandler(async (req, res) => {
+      const category = req.params.category;
+      if (!isValidCategory(category)) {
+        res.status(400).json({ error: 'Nội dung thi đấu không hợp lệ.' });
+        return;
+      }
+      const fallbackGroupCount = store.state.categoryDrawConfig?.[category]?.groupCount ?? 2;
+      const groupCountRaw = Number(req.body?.groupCount ?? fallbackGroupCount);
+      const groupCount = Number.isInteger(groupCountRaw)
+        ? Math.min(4, Math.max(1, groupCountRaw))
+        : fallbackGroupCount;
+      if (store.state.categoryDrawConfig?.[category]) {
+        store.state.categoryDrawConfig[category].groupCount = groupCount;
+      }
+
+      const result = rebalanceCategoryGroups({
+        state: store.state,
+        category,
+        groupCount,
+      });
+
+      if (result.error || !result.updatedPairs || !result.updatedMatches) {
+        res.status(400).json({ error: result.error ?? 'Không thể chia bảng tự động lúc này.' });
+        return;
+      }
+
+      store.state.pairs = result.updatedPairs;
+      store.state.matches = result.updatedMatches;
+
+      const summaryText = (result.groupSummaries ?? [])
+        .map((g) => `Bảng ${g.groupId}: ${g.pairCount} cặp (${g.tierSummary})`)
+        .join(' · ');
+
+      pushNotification({
+        id: `notif_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`,
+        type: 'draw_complete',
+        category,
+        title: `Chia bảng cân bằng trình · ${CATEGORY_LABELS[category]}`,
+        message: summaryText,
+        createdAt: new Date().toISOString(),
+      });
+
+      await persistAndBroadcast();
+      res.json({
+        groupLetters: result.groupLetters ?? [],
+        groupSummaries: result.groupSummaries ?? [],
+        state: store.state,
+      });
+    })
+  );
+
   // Admin bulk random A×D / B×C or balanced draw for a category
   app.post(
     '/api/draw/:category',
@@ -2061,10 +2199,14 @@ function createApiAppWithLifecycle(
       res.status(400).json({ error: 'Nội dung thi đấu không hợp lệ.' });
       return;
     }
-    const groupCountRaw = Number(req.body?.groupCount ?? 2);
+    const fallbackGroupCount = store.state.categoryDrawConfig?.[category]?.groupCount ?? 2;
+    const groupCountRaw = Number(req.body?.groupCount ?? fallbackGroupCount);
     const groupCount = Number.isInteger(groupCountRaw)
       ? Math.min(4, Math.max(1, groupCountRaw))
-      : 2;
+      : fallbackGroupCount;
+    if (store.state.categoryDrawConfig?.[category]) {
+      store.state.categoryDrawConfig[category].groupCount = groupCount;
+    }
     const pairingModeRaw = req.body?.pairingMode;
     const normalizedMode = pairingModeRaw === 'tier_ad_bc' ? 'tier_balanced' : pairingModeRaw;
     const pairingMode: PairingMode =
@@ -2159,14 +2301,24 @@ function createApiAppWithLifecycle(
         ...created,
       ];
 
+      const isPlayoff = created[0]?.stage === 'playoff';
+      const isFinalRoundRobin = created[0]?.stage === 'final_round_robin';
       pushNotification({
         id: `notif_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`,
         type: 'next_match',
         category,
         court: created[0].court,
         matchId: created[0].id,
-        title: `Vòng loại trực tiếp · ${CATEGORY_LABELS[category]}`,
-        message: `Đã xếp lịch ${created.map((c) => `${c.stageLabel} (${c.scheduledTime} · Sân ${c.court}): ${c.pairAName} vs ${c.pairBName}`).join(' · ')}.`,
+        title: isPlayoff
+          ? `Vòng loại chéo 3 bảng · ${CATEGORY_LABELS[category]}`
+          : isFinalRoundRobin
+            ? `Vòng tròn Chung kết · ${CATEGORY_LABELS[category]}`
+            : `Vòng loại trực tiếp · ${CATEGORY_LABELS[category]}`,
+        message: isPlayoff
+          ? `Đã xếp 3 trận loại chéo (1A–2B, 1B–2C, 1C–2A): ${created.map((c) => `${c.stageLabel}: ${c.pairAName} vs ${c.pairBName}`).join(' · ')}. 3 đội thắng vào Vòng tròn Chung kết tranh Nhất, Nhì và Ba.`
+          : isFinalRoundRobin
+            ? `Đã xếp lịch ${created.length} trận vòng tròn Chung kết giữa 3 đội thắng để tính điểm chọn Nhất, Nhì và Ba.`
+            : `Đã xếp lịch ${created.map((c) => `${c.stageLabel} (${c.scheduledTime} · Sân ${c.court}): ${c.pairAName} vs ${c.pairBName}`).join(' · ')}.`,
         speechText: buildCourtCallSpeech(created[0]),
         createdAt: new Date().toISOString(),
       });
@@ -2396,6 +2548,33 @@ function createApiAppWithLifecycle(
         }
       }
 
+      // Auto-create 3-team Final Round-Robin if all 3 cross-playoff matches just completed
+      if (updatedMatch.stage === 'playoff') {
+        const existingFrr = store.state.matches.some(
+          (m) => m.category === updatedMatch.category && m.stage === 'final_round_robin'
+        );
+        if (!existingFrr) {
+          const createdFrr = generateThreeTeamFinalRoundRobin(
+            store.state,
+            updatedMatch.category
+          );
+          if (createdFrr.length > 0) {
+            store.state.matches = [...store.state.matches, ...createdFrr];
+            pushNotification({
+              id: `notif_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`,
+              type: 'next_match',
+              category: updatedMatch.category,
+              court: createdFrr[0].court,
+              matchId: createdFrr[0].id,
+              title: `Vòng tròn Chung kết 3 đội · ${CATEGORY_LABELS[updatedMatch.category]}`,
+              message: `Đã xác định 3 đội thắng vòng loại chéo và xếp lịch 3 trận Vòng tròn Chung kết tính điểm tranh Nhất, Nhì và Ba.`,
+              speechText: buildCourtCallSpeech(createdFrr[0]),
+              createdAt: now,
+            });
+          }
+        }
+      }
+
       notifiedNextMatch = findNextMatchForCourt(store.state.matches, updatedMatch);
       if (notifiedNextMatch) {
         const nextNotif = buildNextMatchNotification(notifiedNextMatch, updatedMatch);
@@ -2468,9 +2647,19 @@ function createApiAppWithLifecycle(
   app.use('/api', (err: unknown, _req: Request, res: Response, _next: NextFunction) => {
     console.error('API route error:', err);
     if (res.headersSent) return;
-    res.status(500).json({
-      error: 'Không thể lưu hoặc đồng bộ dữ liệu lúc này. Vui lòng thử lại.',
-    });
+    const statusCode =
+      err &&
+      typeof err === 'object' &&
+      typeof (err as { statusCode?: unknown }).statusCode === 'number' &&
+      (err as { statusCode: number }).statusCode >= 400 &&
+      (err as { statusCode: number }).statusCode < 600
+        ? (err as { statusCode: number }).statusCode
+        : 500;
+    const message =
+      statusCode === 503 && err instanceof Error && err.message
+        ? err.message
+        : 'Không thể lưu hoặc đồng bộ dữ liệu lúc này. Vui lòng thử lại.';
+    res.status(statusCode).json({ error: message });
   });
 
   const closeSseClients = (): void => {

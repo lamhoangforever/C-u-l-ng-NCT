@@ -14,7 +14,7 @@ export type PairingRule =
   | 'B-C'
   | 'custom'
   | 'balanced';
-export type MatchStage = 'group' | 'semi' | 'final';
+export type MatchStage = 'group' | 'playoff' | 'semi' | 'final' | 'final_round_robin';
 export type MatchStatus = 'scheduled' | 'live' | 'completed';
 export type NotificationType = 'next_match' | 'match_finished' | 'court_call' | 'draw_complete';
 export type BestOfSets = 1 | 3 | 5;
@@ -142,6 +142,7 @@ export interface TournamentSummary {
 export interface CategoryDrawConfig {
   allowedTiers: SkillTier[];
   tierPartnerMap: Record<SkillTier, SkillTier[]>;
+  groupCount?: number;
 }
 
 export interface TournamentState {

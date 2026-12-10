@@ -2,6 +2,7 @@ import type { Category, Match, StandingRow, TournamentState } from '../types';
 import { CATEGORY_LABELS } from '../types';
 import {
   compareMatchDateTime,
+  computeFinalRoundRobinStandings,
   computeGroupStandings,
   DEFAULT_FINAL_FORMAT,
   DEFAULT_QUALIFYING_FORMAT,
@@ -146,7 +147,43 @@ function resolveCategoryBracket(
             : null,
       });
     }
-  } else if (groupKeys.length >= 2) {
+  } else if (groupKeys.length === 3) {
+    const qualFmt = state.qualifyingFormat ?? DEFAULT_QUALIFYING_FORMAT;
+    semis.push({
+      label: 'BÁN KẾT 1',
+      teamA: `Nhất Bảng ${groupKeys[0]}`,
+      teamB: 'Nhì xuất sắc nhất',
+      scoreA: '',
+      scoreB: '',
+      meta: `${qualFmt.bestOf} ván · ${qualFmt.pointsPerSet}đ`,
+    });
+    semis.push({
+      label: 'BÁN KẾT 2',
+      teamA: `Nhất Bảng ${groupKeys[1]}`,
+      teamB: `Nhất Bảng ${groupKeys[2]}`,
+      scoreA: '',
+      scoreB: '',
+      meta: `${qualFmt.bestOf} ván · ${qualFmt.pointsPerSet}đ`,
+    });
+  } else if (groupKeys.length >= 4) {
+    const qualFmt = state.qualifyingFormat ?? DEFAULT_QUALIFYING_FORMAT;
+    semis.push({
+      label: 'BÁN KẾT 1',
+      teamA: `Nhất Bảng ${groupKeys[0]}`,
+      teamB: `Nhất Bảng ${groupKeys[3]}`,
+      scoreA: '',
+      scoreB: '',
+      meta: `${qualFmt.bestOf} ván · ${qualFmt.pointsPerSet}đ`,
+    });
+    semis.push({
+      label: 'BÁN KẾT 2',
+      teamA: `Nhất Bảng ${groupKeys[1]}`,
+      teamB: `Nhất Bảng ${groupKeys[2]}`,
+      scoreA: '',
+      scoreB: '',
+      meta: `${qualFmt.bestOf} ván · ${qualFmt.pointsPerSet}đ`,
+    });
+  } else if (groupKeys.length === 2) {
     const qualFmt = state.qualifyingFormat ?? DEFAULT_QUALIFYING_FORMAT;
     semis.push({
       label: 'BÁN KẾT 1',
@@ -256,9 +293,21 @@ function measureCategoryBlockHeight(
 
   if (options.showBracket) {
     h += 44; // Subsection title
-    const bracket = resolveCategoryBracket(state, category, standings, options.blankScoresForWall);
-    h += bracket.semis.length === 2 ? 320 : 185;
-    h += 28;
+    const hasThreeGroupFlow =
+      groupKeys.length === 3 ||
+      catMatches.some((m) => m.stage === 'playoff' || m.stage === 'final_round_robin');
+    if (hasThreeGroupFlow) {
+      const playoffRowH = 132;
+      const rrRows = computeFinalRoundRobinStandings(state.pairs, state.matches, category);
+      const rowCount = Math.max(3, rrRows.length);
+      const tableH = 54 + 36 + rowCount * 52 + 12;
+      const podiumH = 128;
+      h += playoffRowH + 34 + tableH + 22 + podiumH + 28;
+    } else {
+      const bracket = resolveCategoryBracket(state, category, standings, options.blankScoresForWall);
+      h += bracket.semis.length === 2 ? 320 : 185;
+      h += 28;
+    }
   }
 
   if (options.showSchedule) {
@@ -506,7 +555,6 @@ export function renderTournamentPosterCanvas(
             ctx.fillText('#', cardX + 18, colHeadY);
             ctx.fillText('Cặp vận động viên', cardX + 54, colHeadY);
             ctx.textAlign = 'center';
-            ctx.fillText('Hạng', cardX + cardW - 216, colHeadY);
             ctx.fillText('Trận', cardX + cardW - 148, colHeadY);
             ctx.fillText('T–B', cardX + cardW - 92, colHeadY);
             ctx.fillText('Điểm', cardX + cardW - 36, colHeadY);
@@ -514,7 +562,6 @@ export function renderTournamentPosterCanvas(
             // Rows
             rows.forEach((row, idx) => {
               const rowY = cardY + 90 + idx * 52;
-              const pairInfo = catPairs.find((p) => p.id === row.pairId);
 
               if (!options.blankScoresForWall && idx < 2) {
                 ctx.fillStyle = '#F0FDF4';
@@ -538,30 +585,12 @@ export function renderTournamentPosterCanvas(
               ctx.textAlign = 'left';
               ctx.fillText(String(idx + 1), cardX + 18, midY);
 
-              const nameMaxW = cardW - 304;
+              const nameMaxW = cardW - 236;
               ctx.fillStyle = COLORS.ink;
               ctx.font = `700 19px ${FONT_SANS}`;
-              ctx.fillText(fitText(ctx, row.pairName, nameMaxW), cardX + 54, midY - 7);
+              ctx.fillText(fitText(ctx, row.pairName, nameMaxW), cardX + 54, midY);
 
-              if (pairInfo) {
-                ctx.fillStyle = COLORS.muted;
-                ctx.font = `500 14px ${FONT_MONO}`;
-                ctx.fillText(
-                  `[${pairInfo.playerTiers[0]}] + [${pairInfo.playerTiers[1]}]`,
-                  cardX + 54,
-                  midY + 13
-                );
-              }
-
-              const ruleText = pairInfo
-                ? pairInfo.pairingRule === 'balanced'
-                  ? 'CB'
-                  : `${pairInfo.playerTiers[0]}–${pairInfo.playerTiers[1]}`
-                : '–';
-              ctx.fillStyle = COLORS.emerald;
-              ctx.font = `700 16px ${FONT_MONO}`;
               ctx.textAlign = 'center';
-              ctx.fillText(ruleText, cardX + cardW - 216, midY);
 
               if (options.blankScoresForWall) {
                 // Clean empty rounded write-in boxes for Trận, T–B, Điểm
@@ -597,8 +626,375 @@ export function renderTournamentPosterCanvas(
       }
     }
 
-    // --- SECTION B: KNOCKOUT BRACKET TREE ---
+    // --- SECTION B: 3-GROUP CROSS-PLAYOFF + 3-TEAM FINAL ROUND-ROBIN OR KNOCKOUT BRACKET ---
     if (options.showBracket) {
+      const playoffMatches = catMatches
+        .filter((m) => m.stage === 'playoff')
+        .sort((a, b) => a.order - b.order);
+      const finalRrMatches = catMatches
+        .filter((m) => m.stage === 'final_round_robin')
+        .sort((a, b) => a.order - b.order);
+      const isThreeGroupFinalRr =
+        groupKeys.length === 3 || playoffMatches.length > 0 || finalRrMatches.length > 0;
+
+      if (isThreeGroupFinalRr) {
+        ctx.fillStyle = COLORS.ink;
+        ctx.font = `800 23px ${FONT_DISPLAY}`;
+        ctx.textAlign = 'left';
+        ctx.fillText(
+          '2. LOẠI CHÉO 3 BẢNG (1A–2B · 1B–2C · 1C–2A) → VÒNG TRÒN CHUNG KẾT 3 ĐỘI',
+          padX,
+          cursorY + 14
+        );
+        cursorY += 42;
+
+        // 2A. 3 Cross-Playoff Match Cards
+        const qualFmt = state.qualifyingFormat ?? DEFAULT_QUALIFYING_FORMAT;
+        const formatSlotScore = (m: Match, side: 'A' | 'B'): string => {
+          if (options.blankScoresForWall || m.status === 'scheduled') return '';
+          if (m.sets.length === 1) return String(side === 'A' ? m.sets[0].a : m.sets[0].b);
+          return String(side === 'A' ? m.setsWonA : m.setsWonB);
+        };
+        const makeMeta = (m: Match): string => {
+          const dt = m.scheduledDate ? `${formatDateShortVi(m.scheduledDate)} · ` : '';
+          return `${dt}${m.scheduledTime} · Sân ${m.court}`;
+        };
+
+        const defaultCrossSlots: BracketSlot[] = [
+          {
+            label: 'LOẠI CHÉO 1 (1A–2B)',
+            teamA: 'Nhất Bảng A',
+            teamB: 'Nhì Bảng B',
+            scoreA: '',
+            scoreB: '',
+            meta: `${qualFmt.bestOf} ván · ${qualFmt.pointsPerSet}đ`,
+          },
+          {
+            label: 'LOẠI CHÉO 2 (1B–2C)',
+            teamA: 'Nhất Bảng B',
+            teamB: 'Nhì Bảng C',
+            scoreA: '',
+            scoreB: '',
+            meta: `${qualFmt.bestOf} ván · ${qualFmt.pointsPerSet}đ`,
+          },
+          {
+            label: 'LOẠI CHÉO 3 (1C–2A)',
+            teamA: 'Nhất Bảng C',
+            teamB: 'Nhì Bảng A',
+            scoreA: '',
+            scoreB: '',
+            meta: `${qualFmt.bestOf} ván · ${qualFmt.pointsPerSet}đ`,
+          },
+        ];
+
+        const crossSlots: BracketSlot[] = defaultCrossSlots.map((fallback, idx) => {
+          const m = playoffMatches[idx];
+          if (!m) return fallback;
+          return {
+            label: m.stageLabel.toUpperCase(),
+            teamA: m.pairAName,
+            teamB: m.pairBName,
+            scoreA: formatSlotScore(m, 'A'),
+            scoreB: formatSlotScore(m, 'B'),
+            meta: makeMeta(m),
+            winnerSide:
+              !options.blankScoresForWall && m.status === 'completed'
+                ? m.winnerId === m.pairAId
+                  ? 'A'
+                  : m.winnerId === m.pairBId
+                    ? 'B'
+                    : null
+                : null,
+          };
+        });
+
+        const poGap = 24;
+        const poW = (contentWidth - poGap * 2) / 3;
+        const poH = 132;
+
+        crossSlots.forEach((slot, idx) => {
+          const x = padX + idx * (poW + poGap);
+          const y = cursorY;
+
+          drawRoundRect(ctx, x, y, poW, poH, 14);
+          ctx.fillStyle = '#F8FAFC';
+          ctx.fill();
+          ctx.strokeStyle = COLORS.emerald;
+          ctx.lineWidth = 2;
+          ctx.stroke();
+
+          ctx.fillStyle = COLORS.emerald;
+          ctx.font = `800 15px ${FONT_DISPLAY}`;
+          ctx.textAlign = 'left';
+          ctx.fillText(slot.label, x + 16, y + 21);
+
+          ctx.fillStyle = COLORS.muted;
+          ctx.font = `600 13px ${FONT_MONO}`;
+          ctx.textAlign = 'right';
+          ctx.fillText(fitText(ctx, slot.meta, poW - 190), x + poW - 14, y + 21);
+
+          ctx.strokeStyle = COLORS.lineSoft;
+          ctx.lineWidth = 1.5;
+          ctx.beginPath();
+          ctx.moveTo(x + 12, y + 36);
+          ctx.lineTo(x + poW - 12, y + 36);
+          ctx.stroke();
+
+          const rowH = (poH - 38) / 2;
+          const midA = y + 38 + rowH / 2;
+          const midB = y + 38 + rowH + rowH / 2;
+
+          ctx.fillStyle = slot.winnerSide === 'A' ? COLORS.emerald : COLORS.ink;
+          ctx.font = `${slot.winnerSide === 'A' ? '800' : '600'} 18px ${FONT_SANS}`;
+          ctx.textAlign = 'left';
+          ctx.fillText(fitText(ctx, slot.teamA, poW - 84), x + 16, midA);
+
+          drawRoundRect(ctx, x + poW - 58, y + 43, 44, rowH - 10, 7);
+          ctx.fillStyle = '#FFFFFF';
+          ctx.fill();
+          ctx.strokeStyle = COLORS.border;
+          ctx.lineWidth = 1.5;
+          ctx.stroke();
+          ctx.fillStyle = COLORS.ink;
+          ctx.font = `800 18px ${FONT_MONO}`;
+          ctx.textAlign = 'center';
+          ctx.fillText(slot.scoreA, x + poW - 36, midA);
+
+          ctx.strokeStyle = COLORS.lineSoft;
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.moveTo(x + 14, y + 38 + rowH);
+          ctx.lineTo(x + poW - 14, y + 38 + rowH);
+          ctx.stroke();
+
+          ctx.fillStyle = slot.winnerSide === 'B' ? COLORS.emerald : COLORS.ink;
+          ctx.font = `${slot.winnerSide === 'B' ? '800' : '600'} 18px ${FONT_SANS}`;
+          ctx.textAlign = 'left';
+          ctx.fillText(fitText(ctx, slot.teamB, poW - 84), x + 16, midB);
+
+          drawRoundRect(ctx, x + poW - 58, y + 38 + rowH + 5, 44, rowH - 10, 7);
+          ctx.fillStyle = '#FFFFFF';
+          ctx.fill();
+          ctx.strokeStyle = COLORS.border;
+          ctx.lineWidth = 1.5;
+          ctx.stroke();
+          ctx.fillStyle = COLORS.ink;
+          ctx.font = `800 18px ${FONT_MONO}`;
+          ctx.textAlign = 'center';
+          ctx.fillText(slot.scoreB, x + poW - 36, midB);
+
+          // Downward connector stem to Final Round-Robin table
+          const cx = x + poW / 2;
+          ctx.strokeStyle = COLORS.gold;
+          ctx.lineWidth = 3;
+          ctx.beginPath();
+          ctx.moveTo(cx, y + poH);
+          ctx.lineTo(cx, y + poH + 28);
+          ctx.stroke();
+          ctx.fillStyle = COLORS.gold;
+          ctx.beginPath();
+          ctx.moveTo(cx - 7, y + poH + 22);
+          ctx.lineTo(cx + 7, y + poH + 22);
+          ctx.lineTo(cx, y + poH + 33);
+          ctx.closePath();
+          ctx.fill();
+        });
+        ctx.textAlign = 'left';
+
+        cursorY += poH + 34;
+
+        // 2B. 3-Team Final Round-Robin Standings Table
+        const rrStandings = computeFinalRoundRobinStandings(state.pairs, state.matches, cat);
+        const displayRows: Array<{
+          label: string;
+          played: number;
+          won: number;
+          lost: number;
+          matchPoints: number;
+        }> =
+          rrStandings.length > 0
+            ? rrStandings.map((r) => ({
+                label: r.pairName,
+                played: r.played,
+                won: r.won,
+                lost: r.lost,
+                matchPoints: r.matchPoints,
+              }))
+            : [
+                { label: 'Thắng Loại chéo 1 (1A–2B)', played: 0, won: 0, lost: 0, matchPoints: 0 },
+                { label: 'Thắng Loại chéo 2 (1B–2C)', played: 0, won: 0, lost: 0, matchPoints: 0 },
+                { label: 'Thắng Loại chéo 3 (1C–2A)', played: 0, won: 0, lost: 0, matchPoints: 0 },
+              ];
+
+        const tableH = 54 + 36 + displayRows.length * 52 + 12;
+        const cardX = padX;
+        const cardY = cursorY;
+        const cardW = contentWidth;
+
+        drawRoundRect(ctx, cardX, cardY, cardW, tableH, 16);
+        ctx.fillStyle = COLORS.cardBg;
+        ctx.fill();
+        ctx.strokeStyle = COLORS.gold;
+        ctx.lineWidth = 2.5;
+        ctx.stroke();
+
+        ctx.save();
+        drawRoundRect(ctx, cardX, cardY, cardW, tableH, 16);
+        ctx.clip();
+        ctx.fillStyle = '#B45309';
+        ctx.fillRect(cardX, cardY, cardW, 54);
+        ctx.restore();
+
+        ctx.fillStyle = '#FFFFFF';
+        ctx.font = `800 23px ${FONT_DISPLAY}`;
+        ctx.textAlign = 'left';
+        ctx.fillText('VÒNG TRÒN CHUNG KẾT 3 ĐỘI (TÍNH ĐIỂM NHẤT – NHÌ – BA)', cardX + 22, cardY + 28);
+
+        ctx.fillStyle = '#FDE68A';
+        ctx.font = `600 17px ${FONT_MONO}`;
+        ctx.textAlign = 'right';
+        ctx.fillText('3 đội thắng · Đấu vòng tròn 3 trận', cardX + cardW - 22, cardY + 28);
+
+        const colHeadY = cardY + 72;
+        ctx.fillStyle = '#FFFBEB';
+        ctx.fillRect(cardX + 2, cardY + 54, cardW - 4, 36);
+        ctx.strokeStyle = COLORS.lineSoft;
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.moveTo(cardX, cardY + 90);
+        ctx.lineTo(cardX + cardW, cardY + 90);
+        ctx.stroke();
+
+        ctx.fillStyle = COLORS.muted;
+        ctx.font = `700 16px ${FONT_SANS}`;
+        ctx.textAlign = 'left';
+        ctx.fillText('#', cardX + 20, colHeadY);
+        ctx.fillText('Cặp vận động viên', cardX + 76, colHeadY);
+        ctx.textAlign = 'center';
+        ctx.fillText('Trận', cardX + cardW - 208, colHeadY);
+        ctx.fillText('T–B', cardX + cardW - 128, colHeadY);
+        ctx.fillText('Điểm', cardX + cardW - 48, colHeadY);
+
+        displayRows.forEach((row, idx) => {
+          const rowY = cardY + 90 + idx * 52;
+          if (!options.blankScoresForWall && idx < 3 && rrStandings.length > 0) {
+            ctx.fillStyle = idx === 0 ? '#FEF3C7' : idx === 1 ? '#F1F5F9' : '#FFF7ED';
+            ctx.fillRect(cardX + 2, rowY, cardW - 4, 52);
+          } else if (idx % 2 === 1) {
+            ctx.fillStyle = '#F8FAFC';
+            ctx.fillRect(cardX + 2, rowY, cardW - 4, 52);
+          }
+          if (idx > 0) {
+            ctx.strokeStyle = COLORS.lineSoft;
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.moveTo(cardX + 14, rowY);
+            ctx.lineTo(cardX + cardW - 14, rowY);
+            ctx.stroke();
+          }
+
+          const midY = rowY + 26;
+          ctx.fillStyle = !options.blankScoresForWall && idx < 3 ? '#B45309' : COLORS.muted;
+          ctx.font = `700 18px ${FONT_MONO}`;
+          ctx.textAlign = 'left';
+          ctx.fillText(String(idx + 1), cardX + 20, midY);
+
+          const nameMaxW = cardW - 340;
+          ctx.fillStyle = COLORS.ink;
+          ctx.font = `700 19px ${FONT_SANS}`;
+          ctx.fillText(fitText(ctx, row.label, nameMaxW), cardX + 76, midY);
+
+          ctx.textAlign = 'center';
+          if (options.blankScoresForWall || rrStandings.length === 0) {
+            const boxes: Array<[number, number]> = [
+              [cardX + cardW - 234, 52],
+              [cardX + cardW - 162, 68],
+              [cardX + cardW - 76, 56],
+            ];
+            for (const [bx, bw] of boxes) {
+              drawRoundRect(ctx, bx, rowY + 10, bw, 32, 6);
+              ctx.fillStyle = '#FFFFFF';
+              ctx.fill();
+              ctx.strokeStyle = COLORS.border;
+              ctx.lineWidth = 1.5;
+              ctx.stroke();
+            }
+          } else {
+            ctx.fillStyle = COLORS.ink;
+            ctx.font = `600 17px ${FONT_MONO}`;
+            ctx.fillText(String(row.played), cardX + cardW - 208, midY);
+            ctx.fillText(`${row.won}–${row.lost}`, cardX + cardW - 128, midY);
+            ctx.font = `800 19px ${FONT_MONO}`;
+            ctx.fillText(String(row.matchPoints), cardX + cardW - 48, midY);
+          }
+        });
+
+        cursorY += tableH + 22;
+
+        // 2C. Podium row: Hạng Nhất · Hạng Nhì · Hạng Ba
+        const podiumH = 128;
+        const podiumGap = 24;
+        const podiumW = (contentWidth - podiumGap * 2) / 3;
+        const allRrFinished =
+          finalRrMatches.length > 0 && finalRrMatches.every((m) => m.status === 'completed');
+
+        const podiumItems = [
+          {
+            title: 'HẠNG NHẤT (VÔ ĐỊCH)',
+            fill: COLORS.goldSoft,
+            border: COLORS.gold,
+            titleColor: '#92400E',
+            winner: !options.blankScoresForWall && allRrFinished ? rrStandings[0]?.pairName ?? '' : '',
+          },
+          {
+            title: 'HẠNG NHÌ',
+            fill: '#F1F5F9',
+            border: '#64748B',
+            titleColor: '#334155',
+            winner: !options.blankScoresForWall && allRrFinished ? rrStandings[1]?.pairName ?? '' : '',
+          },
+          {
+            title: 'HẠNG BA',
+            fill: '#FFEDD5',
+            border: '#C2410C',
+            titleColor: '#9A3412',
+            winner: !options.blankScoresForWall && allRrFinished ? rrStandings[2]?.pairName ?? '' : '',
+          },
+        ];
+
+        podiumItems.forEach((item, pIdx) => {
+          const px = padX + pIdx * (podiumW + podiumGap);
+          const py = cursorY;
+
+          drawRoundRect(ctx, px, py, podiumW, podiumH, 16);
+          ctx.fillStyle = item.fill;
+          ctx.fill();
+          ctx.strokeStyle = item.border;
+          ctx.lineWidth = 2.5;
+          ctx.stroke();
+
+          ctx.textAlign = 'center';
+          ctx.fillStyle = item.titleColor;
+          ctx.font = `800 18px ${FONT_DISPLAY}`;
+          ctx.fillText(item.title, px + podiumW / 2, py + 30);
+
+          if (item.winner) {
+            ctx.fillStyle = COLORS.ink;
+            ctx.font = `800 22px ${FONT_DISPLAY}`;
+            ctx.fillText(fitText(ctx, item.winner, podiumW - 36), px + podiumW / 2, py + 82);
+          } else {
+            drawRoundRect(ctx, px + 18, py + 50, podiumW - 36, podiumH - 66, 10);
+            ctx.fillStyle = '#FFFFFF';
+            ctx.fill();
+            ctx.strokeStyle = item.border;
+            ctx.lineWidth = 1.5;
+            ctx.stroke();
+          }
+        });
+        ctx.textAlign = 'left';
+
+        cursorY += podiumH + 28;
+      } else {
       ctx.fillStyle = COLORS.ink;
       ctx.font = `800 23px ${FONT_DISPLAY}`;
       ctx.textAlign = 'left';
@@ -806,6 +1202,7 @@ export function renderTournamentPosterCanvas(
       }
 
       cursorY += areaH + 28;
+      }
     }
 
     // --- SECTION C: COURT SCHEDULE TABLE ---

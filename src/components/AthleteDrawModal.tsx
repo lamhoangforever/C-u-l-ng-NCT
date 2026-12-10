@@ -38,7 +38,8 @@ interface AthleteDrawModalProps {
   onDrawForAthlete: (
     category: Category,
     athleteId: string,
-    allowedPartnerTiers?: SkillTier[]
+    allowedPartnerTiers?: SkillTier[],
+    preferredGroupCount?: number
   ) => Promise<{ newPair: Pair; createdMatches: Match[] }>;
   onUpdateCategoryPartnerTiers: (
     category: Category,
@@ -111,12 +112,14 @@ export function AthleteDrawModal({
     };
   }, [athlete, initialCategory]);
 
-  // Read once-per-category configured partner tiers for this athlete's tier
+  // Read once-per-category configured partner tiers & group count for this category
   const configuredPartnerTiers = useMemo<SkillTier[]>(() => {
     const saved = state.categoryDrawConfig?.[selectedCat]?.tierPartnerMap?.[myTier];
     if (saved && saved.length > 0) return saved;
     return [defaultTargetTier];
   }, [state.categoryDrawConfig, selectedCat, myTier, defaultTargetTier]);
+
+  const configuredGroupCount = state.categoryDrawConfig?.[selectedCat]?.groupCount ?? 2;
 
   const existingPair = useMemo(() => {
     if (!athlete) return null;
@@ -245,7 +248,12 @@ export function AthleteDrawModal({
 
     try {
       const [res] = await Promise.all([
-        onDrawForAthlete(selectedCat, athlete.id, configuredPartnerTiers),
+        onDrawForAthlete(
+          selectedCat,
+          athlete.id,
+          configuredPartnerTiers,
+          configuredGroupCount
+        ),
         new Promise((resolve) => setTimeout(resolve, 750)),
       ]);
       if (spinTimerRef.current) {
@@ -527,7 +535,7 @@ export function AthleteDrawModal({
                 <div className="flex items-center justify-between gap-2">
                   <div className="min-w-0">
                     <p className="text-xs font-bold text-slate-800">
-                      Thiết lập {CATEGORY_LABELS[selectedCat]}: Trình {myTier} ↔ {configuredTiersSummary}
+                      Thiết lập {CATEGORY_LABELS[selectedCat]}: Trình {myTier} ↔ {configuredTiersSummary} · Chia {configuredGroupCount} bảng
                     </p>
                     <p className="text-[11px] text-slate-500 mt-0.5">
                       Áp dụng chung cho toàn bộ nội dung {CATEGORY_LABELS[selectedCat]} (thiết lập 1 lần).

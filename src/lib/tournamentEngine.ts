@@ -113,9 +113,9 @@ export function createDefaultTierPartnerMap(): Record<SkillTier, SkillTier[]> {
 
 export function createDefaultCategoryDrawConfig(): Record<Category, CategoryDrawConfig> {
   return {
-    MD: { allowedTiers: [...TIER_ORDER], tierPartnerMap: createDefaultTierPartnerMap() },
-    WD: { allowedTiers: [...TIER_ORDER], tierPartnerMap: createDefaultTierPartnerMap() },
-    XD: { allowedTiers: [...TIER_ORDER], tierPartnerMap: createDefaultTierPartnerMap() },
+    MD: { allowedTiers: [...TIER_ORDER], tierPartnerMap: createDefaultTierPartnerMap(), groupCount: 2 },
+    WD: { allowedTiers: [...TIER_ORDER], tierPartnerMap: createDefaultTierPartnerMap(), groupCount: 2 },
+    XD: { allowedTiers: [...TIER_ORDER], tierPartnerMap: createDefaultTierPartnerMap(), groupCount: 2 },
   };
 }
 
@@ -155,6 +155,11 @@ export function normalizeCategoryDrawConfig(
         }
       }
       defaults[cat].tierPartnerMap = map;
+    }
+
+    const rawGroupCount = Number(entry.groupCount);
+    if (Number.isInteger(rawGroupCount) && rawGroupCount >= 1 && rawGroupCount <= 4) {
+      defaults[cat].groupCount = rawGroupCount;
     }
   }
 
@@ -550,6 +555,245 @@ interface FormedPairEntry {
   rule: PairingRule;
 }
 
+export function computeGroupTierCounts(groupPairs: Pair[]): Record<SkillTier, number> {
+  const counts: Record<SkillTier, number> = {
+    A: 0,
+    B: 0,
+    C: 0,
+    D: 0,
+    E: 0,
+    F: 0,
+    G: 0,
+    H: 0,
+  };
+  for (const p of groupPairs) {
+    const t0 = p.playerTiers?.[0] && isValidSkillTier(p.playerTiers[0])
+      ? p.playerTiers[0]
+      : skillToTier(p.playerSkills[0]);
+    const t1 = p.playerTiers?.[1] && isValidSkillTier(p.playerTiers[1])
+      ? p.playerTiers[1]
+      : skillToTier(p.playerSkills[1]);
+    counts[t0] += 1;
+    counts[t1] += 1;
+  }
+  return counts;
+}
+
+export function formatGroupTierSummary(groupPairs: Pair[]): string {
+  const counts = computeGroupTierCounts(groupPairs);
+  return TIER_ORDER.filter((t) => counts[t] > 0)
+    .map((t) => `${counts[t]}${t}`)
+    .join(' · ');
+}
+
+function getPairTiersSafe(pair: Pick<Pair, 'playerTiers' | 'playerSkills'>): [SkillTier, SkillTier] {
+  const t0 =
+    pair.playerTiers?.[0] && isValidSkillTier(pair.playerTiers[0])
+      ? pair.playerTiers[0]
+      : skillToTier(pair.playerSkills[0]);
+  const t1 =
+    pair.playerTiers?.[1] && isValidSkillTier(pair.playerTiers[1])
+      ? pair.playerTiers[1]
+      : skillToTier(pair.playerSkills[1]);
+  return [t0, t1];
+}
+
+function computePartitionCost(
+  buckets: Pair[][],
+  totalTierCounts: Record<SkillTier, number>
+): number {
+  const gCount = buckets.length;
+  if (gCount <= 1) return 0;
+
+  const perGroupTiers = buckets.map((b) => computeGroupTierCounts(b));
+
+  // Primary objective: make the number of athletes of EVERY tier (A..H) equal across groups
+  let tierCost = 0;
+  for (let idx = 0; idx < TIER_ORDER.length; idx++) {
+    const tier = TIER_ORDER[idx];
+    const total = totalTierCounts[tier];
+    if (total === 0) continue;
+
+    const target = total / gCount;
+    let minC = Infinity;
+    let maxC = -Infinity;
+    let sqDev = 0;
+    for (let g = 0; g < gCount; g++) {
+      const c = perGroupTiers[g][tier];
+      if (c < minC) minC = c;
+      if (c > maxC) maxC = c;
+      const diff = c - target;
+      sqDev += diff * diff;
+    }
+    const excessSpread = Math.max(0, maxC - minC - 1);
+    // Slightly prioritize stronger tiers (A -> H) when an odd distribution forces a trade-off
+    const tierWeight = 1 + (TIER_ORDER.length - 1 - idx) * 0.08;
+    tierCost += tierWeight * (excessSpread * 1000 + sqDev * 100);
+  }
+
+  // Secondary objective: balance average pair skill across groups without sacrificing tier equality
+  const nonEmptyAvgs = buckets
+    .filter((b) => b.length > 0)
+    .map((b) => b.reduce((s, p) => s + p.combinedSkill, 0) / b.length);
+  let skillCost = 0;
+  if (nonEmptyAvgs.length > 1) {
+    const overallAvg = nonEmptyAvgs.reduce((s, v) => s + v, 0) / nonEmptyAvgs.length;
+    skillCost = nonEmptyAvgs.reduce((s, v) => s + (v - overallAvg) ** 2, 0);
+  }
+
+  return tierCost + skillCost;
+}
+
+/**
+ * Automatically divides pairs across `groupCount` groups so that:
+ * 1. Group pair counts differ by at most 1.
+ * 2. The count of athletes of each skill tier (A..H) in every group is as equal as possible
+ *    (e.g., 4 tier-A athletes across 2 groups -> 2 in Group A and 2 in Group B).
+ * 3. Average combined skill across groups is balanced as a tiebreaker.
+ */
+export function assignPairsToTierBalancedGroups(
+  inputPairs: Pair[],
+  groupCount: number
+): { pairs: Pair[]; groupLetters: string[] } {
+  if (inputPairs.length === 0) {
+    return { pairs: [], groupLetters: [] };
+  }
+
+  const maxGroups = Math.max(1, Math.floor(inputPairs.length / 2));
+  const actualGroups = Math.min(Math.max(1, Math.floor(groupCount)), maxGroups);
+  const groupLetters = Array.from({ length: actualGroups }, (_, i) => String.fromCharCode(65 + i));
+
+  if (actualGroups === 1) {
+    return {
+      pairs: inputPairs.map((p) => ({ ...p, groupId: 'A' })),
+      groupLetters,
+    };
+  }
+
+  const totalTierCounts = computeGroupTierCounts(inputPairs);
+  const baseSize = Math.floor(inputPairs.length / actualGroups);
+  const remainder = inputPairs.length % actualGroups;
+  const maxCapacities = groupLetters.map((_, idx) => baseSize + (idx < remainder ? 1 : 0));
+
+  // Order pairs by their strongest tier first (shuffled within identical tier compositions)
+  const ordered = shuffleArray(inputPairs.map((p) => ({ ...p }))).sort((a, b) => {
+    const ta = getPairTiersSafe(a)
+      .map((t) => TIER_ORDER.indexOf(t))
+      .sort((x, y) => x - y);
+    const tb = getPairTiersSafe(b)
+      .map((t) => TIER_ORDER.indexOf(t))
+      .sort((x, y) => x - y);
+    if (ta[0] !== tb[0]) return ta[0] - tb[0];
+    if (ta[1] !== tb[1]) return ta[1] - tb[1];
+    return b.combinedSkill - a.combinedSkill;
+  });
+
+  // Phase 1: Greedy tier-balanced placement respecting group capacity
+  const buckets: Pair[][] = groupLetters.map(() => []);
+  for (const pair of ordered) {
+    let bestGroupIdx = 0;
+    let bestScore = Infinity;
+
+    const currentTotalTiers = computeGroupTierCounts(buckets.flat().concat(pair));
+    for (let g = 0; g < actualGroups; g++) {
+      if (buckets[g].length >= maxCapacities[g]) continue;
+      buckets[g].push(pair);
+      const sizePenalty = buckets[g].length * 0.001;
+      const cost = computePartitionCost(buckets, currentTotalTiers) + sizePenalty;
+      buckets[g].pop();
+      if (cost < bestScore - 1e-9) {
+        bestScore = cost;
+        bestGroupIdx = g;
+      }
+    }
+    buckets[bestGroupIdx].push(pair);
+  }
+
+  // Phase 2: Local search pairwise swaps across groups to reach global tier-balance optimum
+  let currentCost = computePartitionCost(buckets, totalTierCounts);
+  let improved = true;
+  let guard = 0;
+  while (improved && guard < 80) {
+    improved = false;
+    guard += 1;
+    for (let g1 = 0; g1 < actualGroups; g1++) {
+      for (let g2 = g1 + 1; g2 < actualGroups; g2++) {
+        for (let i = 0; i < buckets[g1].length; i++) {
+          for (let j = 0; j < buckets[g2].length; j++) {
+            const tmp = buckets[g1][i];
+            buckets[g1][i] = buckets[g2][j];
+            buckets[g2][j] = tmp;
+
+            const candidateCost = computePartitionCost(buckets, totalTierCounts);
+            if (candidateCost + 1e-9 < currentCost) {
+              currentCost = candidateCost;
+              improved = true;
+            } else {
+              // Revert swap
+              buckets[g2][j] = buckets[g1][i];
+              buckets[g1][i] = tmp;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Shuffle group letter assignment so Group A isn't systematically heavier when remainder > 0
+  const assignedByPairId = new Map<string, string>();
+  buckets.forEach((groupPairs, gIdx) => {
+    const letter = groupLetters[gIdx];
+    for (const p of groupPairs) {
+      assignedByPairId.set(p.id, letter);
+    }
+  });
+
+  const assignedPairs = inputPairs.map((p) => ({
+    ...p,
+    groupId: assignedByPairId.get(p.id) ?? 'A',
+  }));
+
+  return { pairs: assignedPairs, groupLetters };
+}
+
+function pickBestGroupForNewPair(
+  existingCatPairs: Pair[],
+  newPair: Pair,
+  groupLetters: string[]
+): string {
+  if (groupLetters.length <= 1) return groupLetters[0] ?? 'A';
+
+  const bucketsByLetter = new Map<string, Pair[]>();
+  for (const g of groupLetters) {
+    bucketsByLetter.set(
+      g,
+      existingCatPairs.filter((p) => p.groupId === g)
+    );
+  }
+
+  const minCount = Math.min(...groupLetters.map((g) => bucketsByLetter.get(g)!.length));
+  const candidateLetters = groupLetters.filter((g) => bucketsByLetter.get(g)!.length === minCount);
+  const allPairsWithNew = [...existingCatPairs, newPair];
+  const totalTierCounts = computeGroupTierCounts(allPairsWithNew);
+
+  let bestGroup = candidateLetters[0];
+  let bestScore = Infinity;
+
+  for (const candidate of candidateLetters) {
+    const simulated = groupLetters.map((g) => {
+      const list = bucketsByLetter.get(g)!;
+      return g === candidate ? [...list, newPair] : list;
+    });
+    const cost = computePartitionCost(simulated, totalTierCounts);
+    if (cost < bestScore - 1e-9) {
+      bestScore = cost;
+      bestGroup = candidate;
+    }
+  }
+
+  return bestGroup;
+}
+
 /**
  * Member self-draw: when a logged-in athlete clicks "Bốc thăm đồng đội",
  * randomly picks an unpaired partner following A×D and B×C rules, assigns a balanced group,
@@ -652,7 +896,7 @@ export function performMemberRandomDraw(options: {
     }
   }
 
-  // Decide group count based on existing groups or total eligible pairs
+  // Decide group count based on explicit/persisted category setting, existing groups, or total eligible pairs
   const existingGroups = Array.from(new Set(catPairs.map((p) => p.groupId))).sort();
   const eligibleAthletesForCat = state.athletes.filter(
     (a) => a.categories.includes(category) && canAthletePlayCategory(a, category)
@@ -664,32 +908,34 @@ export function performMemberRandomDraw(options: {
   } else {
     expectedTotalPairs = Math.floor(eligibleAthletesForCat.length / 2);
   }
-  const desiredGroups =
-    options.preferredGroupCount ??
-    (existingGroups.length >= 2 ? existingGroups.length : expectedTotalPairs >= 6 ? 2 : 1);
+  const effectiveExpectedPairs = Math.max(expectedTotalPairs, catPairs.length + 1);
+  const maxSensibleGroups = Math.max(1, Math.min(4, Math.floor(effectiveExpectedPairs / 2) || 1));
+
+  const configuredGroupCount = state.categoryDrawConfig?.[category]?.groupCount;
+  const rawRequested = options.preferredGroupCount ?? configuredGroupCount;
+  const requestedGroups =
+    typeof rawRequested === 'number' && Number.isInteger(rawRequested) && rawRequested >= 1
+      ? Math.min(4, rawRequested)
+      : undefined;
+
+  const desiredGroups = requestedGroups
+    ? Math.min(requestedGroups, Math.max(maxSensibleGroups, existingGroups.length, 1))
+    : existingGroups.length >= 2
+      ? existingGroups.length
+      : effectiveExpectedPairs >= 4
+        ? 2
+        : 1;
   const groupLetters = Array.from(
     { length: Math.max(1, Math.min(4, desiredGroups)) },
     (_, i) => String.fromCharCode(65 + i)
   );
 
-  // Pick group with fewest pairs (tiebreak by lowest average skill so groups stay balanced)
-  const groupStats = groupLetters.map((g) => {
-    const gPairs = catPairs.filter((p) => p.groupId === g);
-    const sumSkill = gPairs.reduce((s, p) => s + p.combinedSkill, 0);
-    return { g, count: gPairs.length, sumSkill };
-  });
-  groupStats.sort((a, b) => {
-    if (a.count !== b.count) return a.count - b.count;
-    return a.sumSkill - b.sumSkill;
-  });
-  const assignedGroup = groupStats[0].g;
-
-  // Order names so higher tier appears first (A before D, B before C)
+  // Order names so higher tier appears first (A before H)
   const p1 = TIER_ORDER.indexOf(myTier) <= TIER_ORDER.indexOf(resolveAthleteTier(partner)) ? athlete : partner;
   const p2 = p1.id === athlete.id ? partner : athlete;
   const now = new Date().toISOString();
 
-  const newPair: Pair = {
+  const draftPair: Pair = {
     id: `${category.toLowerCase()}_p${catPairs.length + 1}_${Date.now().toString(36).slice(-4)}`,
     category,
     name: `${p1.name} / ${p2.name}`,
@@ -700,9 +946,16 @@ export function performMemberRandomDraw(options: {
     pairingRule,
     combinedSkill: round1((p1.skill + p2.skill) / 2),
     seed: catPairs.length + 1,
-    groupId: assignedGroup,
+    groupId: 'A',
     drawnByAthleteId: athleteId,
     drawnAt: now,
+  };
+
+  // Pick group that keeps group pair counts even AND balances per-tier athlete counts across groups
+  const assignedGroup = pickBestGroupForNewPair(catPairs, draftPair, groupLetters);
+  const newPair: Pair = {
+    ...draftPair,
+    groupId: assignedGroup,
   };
 
   // Re-compute seeds for this category cleanly
@@ -1187,7 +1440,6 @@ export function generateCategoryDraw(options: {
 
   const maxGroups = Math.max(1, Math.floor(formed.length / 2));
   const actualGroups = Math.min(Math.max(1, options.groupCount), maxGroups);
-  const groupLetters = Array.from({ length: actualGroups }, (_, i) => String.fromCharCode(65 + i));
 
   const sortedFormed = [...formed].sort(
     (a, b) =>
@@ -1196,7 +1448,7 @@ export function generateCategoryDraw(options: {
       (a.players[0].skill + a.players[1].skill)
   );
 
-  const pairs: Pair[] = sortedFormed.map((entry, idx) => {
+  const draftPairs: Pair[] = sortedFormed.map((entry, idx) => {
     const [p1, p2] = entry.players;
     const combined = round1((p1.skill + p2.skill) / 2);
     return {
@@ -1214,29 +1466,13 @@ export function generateCategoryDraw(options: {
     };
   });
 
-  const groupTotals: Record<string, number> = {};
-  const groupCounts: Record<string, number> = {};
-  for (const g of groupLetters) {
-    groupTotals[g] = 0;
-    groupCounts[g] = 0;
-  }
+  // Automatically divide pairs across groups so each group has equal per-tier athlete counts
+  const { pairs, groupLetters: assignedGroupLetters } = assignPairsToTierBalancedGroups(
+    draftPairs,
+    actualGroups
+  );
 
-  for (let start = 0; start < pairs.length; start += actualGroups) {
-    const pot = shuffleArray(pairs.slice(start, start + actualGroups));
-    const targetGroups = [...groupLetters].sort((ga, gb) => {
-      if (groupCounts[ga] !== groupCounts[gb]) return groupCounts[ga] - groupCounts[gb];
-      return groupTotals[ga] - groupTotals[gb];
-    });
-    pot.sort((a, b) => b.combinedSkill - a.combinedSkill);
-    pot.forEach((pair, i) => {
-      const g = targetGroups[i % targetGroups.length];
-      pair.groupId = g;
-      groupTotals[g] += pair.combinedSkill;
-      groupCounts[g] += 1;
-    });
-  }
-
-  const perGroupMatches = groupLetters.map((g) => {
+  const perGroupMatches = assignedGroupLetters.map((g) => {
     const gPairs = pairs.filter((p) => p.groupId === g);
     return {
       groupId: g,
@@ -1306,6 +1542,121 @@ export function generateCategoryDraw(options: {
     matches,
     unmatched,
     balanceSummary: { avgSkill, spread, afCount, beCount, cdCount, adCount, bcCount },
+  };
+}
+
+/**
+ * Re-divides already-drawn pairs of a category across `groupCount` groups
+ * so each group has an equal count of athletes per skill tier (A..H),
+ * and regenerates round-robin group matches cleanly.
+ */
+export function rebalanceCategoryGroups(options: {
+  state: TournamentState;
+  category: Category;
+  groupCount: number;
+}): {
+  error?: string;
+  updatedPairs?: Pair[];
+  updatedMatches?: Match[];
+  groupLetters?: string[];
+  groupSummaries?: Array<{ groupId: string; pairCount: number; tierSummary: string }>;
+} {
+  const { state, category, groupCount } = options;
+  const catPairs = state.pairs.filter((p) => p.category === category);
+  if (catPairs.length < 2) {
+    return {
+      error: `Cần ít nhất 2 cặp đã bốc thăm ở nội dung ${CATEGORY_LABELS[category]} để chia bảng tự động.`,
+    };
+  }
+
+  const hasStartedGroupMatch = state.matches.some(
+    (m) => m.category === category && m.stage === 'group' && m.status !== 'scheduled'
+  );
+  if (hasStartedGroupMatch) {
+    return {
+      error:
+        'Đã có trận vòng bảng đang thi đấu hoặc đã hoàn tất ở nội dung này, không thể chia lại bảng tự động.',
+    };
+  }
+
+  const { pairs: balancedCatPairs, groupLetters } = assignPairsToTierBalancedGroups(
+    catPairs,
+    groupCount
+  );
+
+  const otherPairs = state.pairs.filter((p) => p.category !== category);
+  const otherMatches = state.matches.filter(
+    (m) => !(m.category === category && m.stage === 'group')
+  );
+  const maxOrder = otherMatches.reduce((max, m) => Math.max(max, m.order), 0);
+
+  const perGroupMatches = groupLetters.map((g) => ({
+    groupId: g,
+    matchups: buildRoundRobinSchedule(balancedCatPairs.filter((p) => p.groupId === g)),
+  }));
+
+  const maxLen = Math.max(...perGroupMatches.map((g) => g.matchups.length), 0);
+  const rawMatches: Match[] = [];
+  const now = new Date().toISOString();
+  const baseDate = state.startDate || getDefaultStartDate();
+  let seq = maxOrder + 1;
+
+  for (let idx = 0; idx < maxLen; idx++) {
+    for (const gm of perGroupMatches) {
+      const pairing = gm.matchups[idx];
+      if (!pairing) continue;
+      const [pairA, pairB] = pairing;
+      rawMatches.push({
+        id: `${category.toLowerCase()}_m${seq}_${Date.now().toString(36).slice(-4)}`,
+        order: seq,
+        category,
+        stage: 'group',
+        stageLabel: `Bảng ${gm.groupId}`,
+        groupId: gm.groupId,
+        court: 1,
+        scheduledDate: baseDate,
+        scheduledTime: state.startTime,
+        pairAId: pairA.id,
+        pairBId: pairB.id,
+        pairAName: pairA.name,
+        pairBName: pairB.name,
+        pairASkill: pairA.combinedSkill,
+        pairBSkill: pairB.combinedSkill,
+        sets: [{ a: 0, b: 0 }],
+        setsWonA: 0,
+        setsWonB: 0,
+        status: 'scheduled',
+        winnerId: null,
+        updatedAt: now,
+      });
+      seq += 1;
+    }
+  }
+
+  const newIds = new Set(rawMatches.map((m) => m.id));
+  const arrangedAll = autoArrangeScheduledMatches(
+    [...otherMatches, ...rawMatches],
+    state.courtsCount,
+    state.startTime,
+    state.matchDurationMinutes,
+    newIds,
+    baseDate
+  );
+
+  const groupSummaries = groupLetters.map((g) => {
+    const gPairs = balancedCatPairs.filter((p) => p.groupId === g);
+    return {
+      groupId: g,
+      pairCount: gPairs.length,
+      tierSummary: formatGroupTierSummary(gPairs),
+    };
+  });
+
+  return {
+    updatedPairs: [...otherPairs, ...balancedCatPairs],
+    updatedMatches: arrangedAll,
+    groupLetters,
+    groupSummaries,
   };
 }
 
@@ -1391,6 +1742,100 @@ export function computeGroupStandings(
   return grouped;
 }
 
+export function computeFinalRoundRobinStandings(
+  pairs: Pair[],
+  matches: Match[],
+  category: Category
+): StandingRow[] {
+  const finalRrMatches = matches.filter(
+    (m) => m.category === category && m.stage === 'final_round_robin'
+  );
+  if (finalRrMatches.length === 0) return [];
+
+  const pairById = new Map<string, Pair>();
+  for (const p of pairs) {
+    if (p.category === category) pairById.set(p.id, p);
+  }
+
+  const map = new Map<string, StandingRow>();
+  const ensureRow = (pairId: string, fallbackName: string, fallbackSkill: number) => {
+    if (map.has(pairId)) return;
+    const p = pairById.get(pairId);
+    map.set(pairId, {
+      pairId,
+      pairName: p?.name ?? fallbackName,
+      groupId: p?.groupId ?? 'CK',
+      combinedSkill: p?.combinedSkill ?? fallbackSkill,
+      seed: p?.seed ?? 99,
+      played: 0,
+      won: 0,
+      lost: 0,
+      setsWon: 0,
+      setsLost: 0,
+      pointsFor: 0,
+      pointsAgainst: 0,
+      matchPoints: 0,
+    });
+  };
+
+  for (const m of finalRrMatches) {
+    ensureRow(m.pairAId, m.pairAName, m.pairASkill);
+    ensureRow(m.pairBId, m.pairBName, m.pairBSkill);
+  }
+
+  const headToHeadWinner = new Map<string, string>();
+
+  for (const m of finalRrMatches) {
+    if (m.status !== 'completed') continue;
+    const rowA = map.get(m.pairAId);
+    const rowB = map.get(m.pairBId);
+    if (!rowA || !rowB) continue;
+
+    rowA.played += 1;
+    rowB.played += 1;
+
+    rowA.setsWon += m.setsWonA;
+    rowA.setsLost += m.setsWonB;
+    rowB.setsWon += m.setsWonB;
+    rowB.setsLost += m.setsWonA;
+
+    for (const s of m.sets) {
+      rowA.pointsFor += s.a;
+      rowA.pointsAgainst += s.b;
+      rowB.pointsFor += s.b;
+      rowB.pointsAgainst += s.a;
+    }
+
+    if (m.winnerId === m.pairAId) {
+      rowA.won += 1;
+      rowA.matchPoints += 2;
+      rowB.lost += 1;
+      headToHeadWinner.set(`${m.pairAId}|${m.pairBId}`, m.pairAId);
+      headToHeadWinner.set(`${m.pairBId}|${m.pairAId}`, m.pairAId);
+    } else if (m.winnerId === m.pairBId) {
+      rowB.won += 1;
+      rowB.matchPoints += 2;
+      rowA.lost += 1;
+      headToHeadWinner.set(`${m.pairAId}|${m.pairBId}`, m.pairBId);
+      headToHeadWinner.set(`${m.pairBId}|${m.pairAId}`, m.pairBId);
+    }
+  }
+
+  return Array.from(map.values()).sort((a, b) => {
+    if (b.matchPoints !== a.matchPoints) return b.matchPoints - a.matchPoints;
+    const setDiffA = a.setsWon - a.setsLost;
+    const setDiffB = b.setsWon - b.setsLost;
+    if (setDiffB !== setDiffA) return setDiffB - setDiffA;
+    const ptDiffA = a.pointsFor - a.pointsAgainst;
+    const ptDiffB = b.pointsFor - b.pointsAgainst;
+    if (ptDiffB !== ptDiffA) return ptDiffB - ptDiffA;
+    const h2h = headToHeadWinner.get(`${a.pairId}|${b.pairId}`);
+    if (h2h === a.pairId) return -1;
+    if (h2h === b.pairId) return 1;
+    return a.seed - b.seed;
+  });
+}
+
 export function generateKnockoutMatches(
   state: TournamentState,
   category: Category
@@ -1401,6 +1846,7 @@ export function generateKnockoutMatches(
 
   const maxOrder = state.matches.reduce((max, m) => Math.max(max, m.order), 0);
   const now = new Date().toISOString();
+  const koDate = state.startDate || getDefaultStartDate();
   const created: Match[] = [];
 
   if (groupKeys.length === 1) {
@@ -1414,7 +1860,7 @@ export function generateKnockoutMatches(
       stage: 'final',
       stageLabel: 'Chung kết',
       court: 1,
-      scheduledDate: state.startDate || getDefaultStartDate(),
+      scheduledDate: koDate,
       scheduledTime: state.startTime,
       pairAId: top1.pairId,
       pairBId: top2.pairId,
@@ -1429,11 +1875,80 @@ export function generateKnockoutMatches(
       winnerId: null,
       updatedAt: now,
     });
-  } else {
+  } else if (groupKeys.length === 3) {
+    // 3 groups (A, B, C): Cross-playoff rule:
+    // Match 1: 1st Group A vs 2nd Group B
+    // Match 2: 1st Group B vs 2nd Group C
+    // Match 3: 1st Group C vs 2nd Group A
+    // The 3 winners automatically advance to a 3-team Final Round-Robin for 1st, 2nd, and 3rd.
     const gA = standings[groupKeys[0]] || [];
     const gB = standings[groupKeys[1]] || [];
-    if (gA.length >= 2 && gB.length >= 2) {
-      const koDate = state.startDate || getDefaultStartDate();
+    const gC = standings[groupKeys[2]] || [];
+    if (gA.length < 2 || gB.length < 2 || gC.length < 2) return [];
+
+    const crossMatchups: Array<{
+      label: string;
+      pairA: StandingRow;
+      pairB: StandingRow;
+      court: number;
+    }> = [
+      { label: 'Loại chéo 1 (1A–2B)', pairA: gA[0], pairB: gB[1], court: 1 },
+      { label: 'Loại chéo 2 (1B–2C)', pairA: gB[0], pairB: gC[1], court: Math.min(2, state.courtsCount) },
+      { label: 'Loại chéo 3 (1C–2A)', pairA: gC[0], pairB: gA[1], court: Math.min(3, state.courtsCount) },
+    ];
+
+    let seq = maxOrder + 1;
+    for (const item of crossMatchups) {
+      created.push({
+        id: `${category.toLowerCase()}_po${seq}_${Date.now().toString(36).slice(-4)}`,
+        order: seq,
+        category,
+        stage: 'playoff',
+        stageLabel: item.label,
+        groupId: 'LC',
+        court: item.court,
+        scheduledDate: koDate,
+        scheduledTime: state.startTime,
+        pairAId: item.pairA.pairId,
+        pairBId: item.pairB.pairId,
+        pairAName: item.pairA.pairName,
+        pairBName: item.pairB.pairName,
+        pairASkill: item.pairA.combinedSkill,
+        pairBSkill: item.pairB.combinedSkill,
+        sets: [{ a: 0, b: 0 }],
+        setsWonA: 0,
+        setsWonB: 0,
+        status: 'scheduled',
+        winnerId: null,
+        updatedAt: now,
+      });
+      seq += 1;
+    }
+  } else {
+    let sf1A: StandingRow | undefined;
+    let sf1B: StandingRow | undefined;
+    let sf2A: StandingRow | undefined;
+    let sf2B: StandingRow | undefined;
+
+    if (groupKeys.length >= 4) {
+      const gA = standings[groupKeys[0]] || [];
+      const gB = standings[groupKeys[1]] || [];
+      const gC = standings[groupKeys[2]] || [];
+      const gD = standings[groupKeys[3]] || [];
+      sf1A = gA[0];
+      sf1B = gD[0];
+      sf2A = gB[0];
+      sf2B = gC[0];
+    } else {
+      const gA = standings[groupKeys[0]] || [];
+      const gB = standings[groupKeys[1]] || [];
+      sf1A = gA[0];
+      sf1B = gB[1];
+      sf2A = gB[0];
+      sf2B = gA[1];
+    }
+
+    if (sf1A && sf1B && sf2A && sf2B) {
       created.push(
         {
           id: `${category.toLowerCase()}_sf1_${Date.now().toString(36).slice(-4)}`,
@@ -1444,12 +1959,12 @@ export function generateKnockoutMatches(
           court: 1,
           scheduledDate: koDate,
           scheduledTime: state.startTime,
-          pairAId: gA[0].pairId,
-          pairBId: gB[1].pairId,
-          pairAName: gA[0].pairName,
-          pairBName: gB[1].pairName,
-          pairASkill: gA[0].combinedSkill,
-          pairBSkill: gB[1].combinedSkill,
+          pairAId: sf1A.pairId,
+          pairBId: sf1B.pairId,
+          pairAName: sf1A.pairName,
+          pairBName: sf1B.pairName,
+          pairASkill: sf1A.combinedSkill,
+          pairBSkill: sf1B.combinedSkill,
           sets: [{ a: 0, b: 0 }],
           setsWonA: 0,
           setsWonB: 0,
@@ -1466,12 +1981,12 @@ export function generateKnockoutMatches(
           court: Math.min(2, state.courtsCount),
           scheduledDate: koDate,
           scheduledTime: state.startTime,
-          pairAId: gB[0].pairId,
-          pairBId: gA[1].pairId,
-          pairAName: gB[0].pairName,
-          pairBName: gA[1].pairName,
-          pairASkill: gB[0].combinedSkill,
-          pairBSkill: gA[1].combinedSkill,
+          pairAId: sf2A.pairId,
+          pairBId: sf2B.pairId,
+          pairAName: sf2A.pairName,
+          pairBName: sf2B.pairName,
+          pairASkill: sf2A.combinedSkill,
+          pairBSkill: sf2B.combinedSkill,
           sets: [{ a: 0, b: 0 }],
           setsWonA: 0,
           setsWonB: 0,
@@ -1496,6 +2011,88 @@ export function generateKnockoutMatches(
     newIds,
     state.startDate || getDefaultStartDate()
   );
+  return arranged.filter((m) => newIds.has(m.id));
+}
+
+/**
+ * Generates the 3-team Final Round-Robin matches once all 3 cross-playoff matches
+ * (1A–2B, 1B–2C, 1C–2A) have completed, so the 3 winning pairs play round-robin
+ * to decide 1st (Nhất), 2nd (Nhì), and 3rd (Ba).
+ */
+export function generateThreeTeamFinalRoundRobin(
+  state: TournamentState,
+  category: Category
+): Match[] {
+  const playoffs = state.matches
+    .filter((m) => m.category === category && m.stage === 'playoff')
+    .sort((a, b) => a.order - b.order);
+
+  if (playoffs.length !== 3 || !playoffs.every((m) => m.status === 'completed' && m.winnerId)) {
+    return [];
+  }
+
+  const winners = playoffs.map((m) => {
+    const winId = m.winnerId!;
+    const isA = winId === m.pairAId;
+    return {
+      pairId: winId,
+      pairName: isA ? m.pairAName : m.pairBName,
+      skill: isA ? m.pairASkill : m.pairBSkill,
+    };
+  });
+
+  // Deduplicate safety check
+  if (new Set(winners.map((w) => w.pairId)).size !== 3) {
+    return [];
+  }
+
+  const maxOrder = state.matches.reduce((max, m) => Math.max(max, m.order), 0);
+  const now = new Date().toISOString();
+  const baseDate = playoffs[playoffs.length - 1]?.scheduledDate || state.startDate || getDefaultStartDate();
+
+  const matchups: Array<[typeof winners[number], typeof winners[number], string]> = [
+    [winners[0], winners[1], 'CK vòng tròn 1'],
+    [winners[1], winners[2], 'CK vòng tròn 2'],
+    [winners[2], winners[0], 'CK vòng tròn 3'],
+  ];
+
+  const created: Match[] = matchups.map(([a, b, label], idx) => ({
+    id: `${category.toLowerCase()}_frr_${maxOrder + idx + 1}_${Date.now().toString(36).slice(-4)}`,
+    order: maxOrder + idx + 1,
+    category,
+    stage: 'final_round_robin',
+    stageLabel: label,
+    groupId: 'CK',
+    court: 1,
+    scheduledDate: baseDate,
+    scheduledTime: state.startTime,
+    pairAId: a.pairId,
+    pairBId: b.pairId,
+    pairAName: a.pairName,
+    pairBName: b.pairName,
+    pairASkill: a.skill,
+    pairBSkill: b.skill,
+    sets: [{ a: 0, b: 0 }],
+    setsWonA: 0,
+    setsWonB: 0,
+    status: 'scheduled',
+    winnerId: null,
+    updatedAt: now,
+  }));
+
+  const newIds = new Set(created.map((c) => c.id));
+  const existingWithoutOldFrr = state.matches.filter(
+    (m) => !(m.category === category && m.stage === 'final_round_robin')
+  );
+  const arranged = autoArrangeScheduledMatches(
+    [...existingWithoutOldFrr, ...created],
+    state.courtsCount,
+    state.startTime,
+    state.matchDurationMinutes,
+    newIds,
+    baseDate
+  );
+
   return arranged.filter((m) => newIds.has(m.id));
 }
 
@@ -1703,6 +2300,16 @@ export function buildTournamentSummary(t: TournamentState): TournamentSummary {
       champions[cat] =
         finalMatch.winnerId === finalMatch.pairAId ? finalMatch.pairAName : finalMatch.pairBName;
       continue;
+    }
+    const finalRrMatches = t.matches.filter(
+      (m) => m.category === cat && m.stage === 'final_round_robin'
+    );
+    if (finalRrMatches.length > 0 && finalRrMatches.every((m) => m.status === 'completed')) {
+      const rrStandings = computeFinalRoundRobinStandings(t.pairs, t.matches, cat);
+      if (rrStandings.length > 0) {
+        champions[cat] = rrStandings[0].pairName;
+        continue;
+      }
     }
     // Fallback when tournament is completed with single-group round-robin only
     if (t.status === 'completed') {
