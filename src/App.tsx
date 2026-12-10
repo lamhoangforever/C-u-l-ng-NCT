@@ -66,6 +66,7 @@ import {
   TournamentManagerModal,
   type CreateTournamentPayload,
 } from './components/TournamentManagerModal';
+import { TimeSelect } from './components/TimeSelect';
 import type { PosterScope } from './lib/posterRenderer';
 
 export default function App() {
@@ -948,7 +949,7 @@ export default function App() {
       )}
 
       {/* Main content container */}
-      <main className="flex-1 w-full max-w-6xl mx-auto px-4 md:px-6 pt-4 md:pt-7 pb-24 md:pb-12">
+      <main className="flex-1 w-full max-w-6xl mx-auto px-4 md:px-6 pt-4 md:pt-7 pb-28 md:pb-24">
         {loading ? (
           <div className="space-y-4">
             <div className="h-32 rounded-2xl bg-white border border-slate-200/80 animate-pulse" />
@@ -1064,19 +1065,16 @@ export default function App() {
                       className="h-8 px-2 rounded-lg bg-emerald-900 border border-emerald-700 text-white font-mono text-xs focus:outline-none"
                     />
                   </label>
-                  <label className="flex items-center gap-1.5">
+                  <div className="flex items-center gap-1.5">
                     <span className="text-emerald-200">Giờ:</span>
-                    <input
-                      type="time"
+                    <TimeSelect
                       value={state.startTime}
-                      onChange={(e) => {
-                        if (e.target.value) {
-                          handleSettingsChange({ startTime: e.target.value });
-                        }
-                      }}
-                      className="h-8 px-2 rounded-lg bg-emerald-900 border border-emerald-700 text-white font-mono text-xs focus:outline-none"
+                      onChange={(nextTime) => handleSettingsChange({ startTime: nextTime })}
+                      variant="dark"
+                      size="sm"
+                      ariaLabel="Giờ bắt đầu giải"
                     />
-                  </label>
+                  </div>
                   <label className="flex items-center gap-1.5">
                     <span className="text-emerald-200">Mỗi trận:</span>
                     <select

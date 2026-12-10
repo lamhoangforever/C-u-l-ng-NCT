@@ -15,6 +15,7 @@ import {
   UserPlus,
   X,
 } from 'lucide-react';
+import { TimeSelect } from './TimeSelect';
 import type {
   Athlete,
   BestOfSets,
@@ -388,12 +389,12 @@ export function TournamentManagerModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-slate-950/55 flex items-end md:items-center justify-center p-0 md:p-4"
+      className="fixed inset-0 z-50 bg-slate-950/55 flex items-center justify-center p-3 pb-24 md:p-4 md:pb-24"
       role="dialog"
       aria-modal="true"
       aria-label="Quản lý các giải đấu đã lưu"
     >
-      <div className="bg-white w-full md:max-w-3xl max-h-[92vh] rounded-t-3xl md:rounded-2xl shadow-2xl flex flex-col overflow-hidden">
+      <div className="bg-white w-full max-w-3xl max-h-[calc(100dvh-7.5rem)] rounded-2xl shadow-2xl flex flex-col overflow-hidden">
         {/* Modal Header */}
         <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-3 shrink-0">
           <div className="min-w-0">
@@ -730,17 +731,17 @@ export function TournamentManagerModal({
                       className="w-full h-10 px-2.5 rounded-xl border border-slate-200 text-xs font-mono text-slate-900 focus:outline-none focus:border-[#0E7C5B]"
                     />
                   </label>
-                  <label className="block">
+                  <div className="block">
                     <span className="block text-xs font-medium text-slate-600 mb-1">
                       Giờ bắt đầu
                     </span>
-                    <input
-                      type="time"
+                    <TimeSelect
                       value={startTime}
-                      onChange={(e) => setStartTime(e.target.value)}
-                      className="w-full h-10 px-2.5 rounded-xl border border-slate-200 text-xs font-mono text-slate-900 focus:outline-none focus:border-[#0E7C5B]"
+                      onChange={setStartTime}
+                      size="md"
+                      ariaLabel="Giờ bắt đầu"
                     />
-                  </label>
+                  </div>
                   <label className="block">
                     <span className="block text-xs font-medium text-slate-600 mb-1">Số sân</span>
                     <select

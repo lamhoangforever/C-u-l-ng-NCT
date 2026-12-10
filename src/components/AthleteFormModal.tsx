@@ -143,13 +143,12 @@ export function AthleteFormModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-xs flex items-end md:items-center justify-center p-0 md:p-4"
+      className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-xs flex items-center justify-center p-3 pb-24 md:p-4 md:pb-24"
       role="dialog"
       aria-modal="true"
       aria-labelledby="athlete-modal-title"
     >
-      <div className="w-full md:max-w-md bg-white rounded-t-3xl md:rounded-2xl p-6 pb-8 md:pb-6 shadow-2xl max-h-[90vh] overflow-y-auto">
-        <div className="w-10 h-1.5 bg-slate-200 rounded-full mx-auto mb-4 md:hidden" />
+      <div className="w-full max-w-md bg-white rounded-2xl p-5 md:p-6 shadow-2xl max-h-[calc(100dvh-7.5rem)] overflow-y-auto">
         <div className="flex items-center justify-between mb-4">
           <h3 id="athlete-modal-title" className="text-lg font-bold text-slate-900">
             {editing ? 'Cập nhật vận động viên' : 'Thêm vận động viên mới'}

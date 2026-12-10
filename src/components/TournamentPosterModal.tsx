@@ -121,15 +121,14 @@ export function TournamentPosterModal({
       )}
 
       <div
-        className="poster-modal-backdrop fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-end md:items-center justify-center p-0 md:p-4"
+        className="poster-modal-backdrop fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-3 pb-24 md:p-4 md:pb-24"
         role="dialog"
         aria-modal="true"
         aria-labelledby="poster-modal-title"
       >
-        <div className="w-full md:max-w-5xl max-h-[94vh] bg-white rounded-t-3xl md:rounded-2xl flex flex-col overflow-hidden shadow-2xl">
+        <div className="w-full max-w-5xl max-h-[calc(100dvh-7.5rem)] bg-white rounded-2xl flex flex-col overflow-hidden shadow-2xl">
           {/* Header */}
           <div className="px-5 md:px-6 pt-4 pb-3 border-b border-slate-100 shrink-0">
-            <div className="w-10 h-1.5 bg-slate-200 rounded-full mx-auto mb-3 md:hidden" />
             <div className="flex items-start justify-between gap-3">
               <div>
                 <p className="text-xs font-semibold text-[#0E7C5B]">

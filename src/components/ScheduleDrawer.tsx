@@ -9,6 +9,7 @@ import {
   getDefaultStartDate,
   parseTimeToMinutes,
 } from '../lib/tournamentEngine';
+import { TimeSelect } from './TimeSelect';
 
 interface ScheduleDrawerProps {
   match: Match | null;
@@ -68,13 +69,12 @@ export function ScheduleDrawer({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-xs flex items-end md:items-center justify-center p-0 md:p-4"
+      className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-xs flex items-center justify-center p-3 pb-24 md:p-4 md:pb-24"
       role="dialog"
       aria-modal="true"
       aria-labelledby="schedule-drawer-title"
     >
-      <div className="w-full md:max-w-md max-h-[92vh] overflow-y-auto bg-white rounded-t-3xl md:rounded-2xl p-6 pb-8 md:pb-6 shadow-2xl">
-        <div className="w-10 h-1.5 bg-slate-200 rounded-full mx-auto mb-4 md:hidden" />
+      <div className="w-full max-w-md max-h-[calc(100dvh-7.5rem)] overflow-y-auto bg-white rounded-2xl p-5 md:p-6 shadow-2xl">
 
         <div className="flex items-start justify-between gap-3 mb-4">
           <div>
@@ -153,13 +153,12 @@ export function ScheduleDrawer({
             >
               Giờ thi đấu
             </label>
-            <input
+            <TimeSelect
               id="match-scheduled-time"
-              type="time"
               value={scheduledTime}
-              onChange={(e) => setScheduledTime(e.target.value)}
-              required
-              className="w-full h-12 px-4 rounded-xl border border-slate-200 bg-slate-50 focus:bg-white focus:border-[#0E7C5B] focus:outline-none font-mono text-lg font-bold tabular-nums text-slate-900"
+              onChange={setScheduledTime}
+              size="lg"
+              ariaLabel="Giờ thi đấu"
             />
 
             <div className="grid grid-cols-4 gap-2 mt-2">
