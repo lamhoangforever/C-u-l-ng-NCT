@@ -31,6 +31,7 @@ interface MatchesViewProps {
   onOpenPoster: (scope: PosterScope) => void;
   onOpenTournamentManager: (view: 'list' | 'create') => void;
   onOpenAdminLogin: () => void;
+  onOpenMotionScorer: (match: Match) => void;
 }
 
 type CategoryFilter = 'ALL' | Category;
@@ -54,6 +55,7 @@ export function MatchesView({
   onOpenPoster,
   onOpenTournamentManager,
   onOpenAdminLogin,
+  onOpenMotionScorer,
 }: MatchesViewProps) {
   const [categoryFilter, setCategoryFilter] = useState<CategoryFilter>('ALL');
   const [dateFilter, setDateFilter] = useState<'ALL' | string>('ALL');
@@ -365,6 +367,7 @@ export function MatchesView({
               onEditScore={onEditScore}
               onEditSchedule={onEditSchedule}
               onCallCourt={handleCall}
+              onOpenMotionScorer={onOpenMotionScorer}
               callingCourt={callingId === match.id}
             />
           ))}

@@ -94,6 +94,7 @@ interface GroupsViewProps {
     patch: Partial<CategoryDrawConfig>
   ) => Promise<void>;
   onOpenPoster: (scope: Category) => void;
+  onOpenMotionScorer: (match: Match) => void;
 }
 
 export function GroupsView({
@@ -115,6 +116,7 @@ export function GroupsView({
   onDeletePair,
   onUpdateCategoryDrawConfig,
   onOpenPoster,
+  onOpenMotionScorer,
 }: GroupsViewProps) {
   const [category, setCategory] = useState<Category>('MD');
   const [pairingMode, setPairingMode] = useState<PairingMode>('tier_balanced');
@@ -1148,6 +1150,7 @@ export function GroupsView({
                 onSpeakMatch={onSpeakMatch}
                 onEditScore={onEditScore}
                 onEditSchedule={onEditSchedule}
+                onOpenMotionScorer={onOpenMotionScorer}
               />
             ))}
           </div>
@@ -1266,6 +1269,7 @@ export function GroupsView({
                 onSpeakMatch={onSpeakMatch}
                 onEditScore={onEditScore}
                 onEditSchedule={onEditSchedule}
+                onOpenMotionScorer={onOpenMotionScorer}
               />
             ))}
           </div>
@@ -1291,6 +1295,7 @@ export function GroupsView({
                 onSpeakMatch={onSpeakMatch}
                 onEditScore={onEditScore}
                 onEditSchedule={onEditSchedule}
+                onOpenMotionScorer={onOpenMotionScorer}
               />
             ))}
           </div>

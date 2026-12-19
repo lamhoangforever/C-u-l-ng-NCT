@@ -67,6 +67,7 @@ import {
   type CreateTournamentPayload,
 } from './components/TournamentManagerModal';
 import { TimeSelect } from './components/TimeSelect';
+import { MotionScoreboardView } from './components/MotionScoreboardView';
 import type { PosterScope } from './lib/posterRenderer';
 
 export default function App() {
@@ -79,6 +80,7 @@ export default function App() {
 
   // Navigation & UI state
   const [activeTab, setActiveTab] = useState<NavTab>('matches');
+  const [motionMatchId, setMotionMatchId] = useState<string | null>(null);
   const [spotlightPlayer, setSpotlightPlayer] = useState('');
   const [scoringMatch, setScoringMatch] = useState<Match | null>(null);
   const [schedulingMatch, setSchedulingMatch] = useState<Match | null>(null);
@@ -431,6 +433,11 @@ export default function App() {
     if (tab === 'notifications') {
       setUnreadCount(0);
     }
+  }
+
+  function handleOpenMotionScorerForMatch(match: Match) {
+    setMotionMatchId(match.id);
+    setActiveTab('motion_scorer');
   }
 
   async function openAdminModal() {
@@ -949,7 +956,13 @@ export default function App() {
       )}
 
       {/* Main content container */}
-      <main className="flex-1 w-full max-w-6xl mx-auto px-4 md:px-6 pt-4 md:pt-7 pb-28 md:pb-24">
+      <main
+        className={`flex-1 w-full max-w-6xl mx-auto px-3 sm:px-4 md:px-6 ${
+          activeTab === 'motion_scorer'
+            ? 'pt-2 pb-16 md:pt-5 md:pb-24'
+            : 'pt-4 md:pt-7 pb-28 md:pb-24'
+        }`}
+      >
         {loading ? (
           <div className="space-y-4">
             <div className="h-32 rounded-2xl bg-white border border-slate-200/80 animate-pulse" />
@@ -1014,8 +1027,8 @@ export default function App() {
               </div>
             )}
 
-            {/* Admin tournament & schedule control bar */}
-            {effectiveIsAdmin && (
+            {/* Admin tournament & schedule control bar (hidden on motion_scorer so board fits 1 phone screen) */}
+            {effectiveIsAdmin && activeTab !== 'motion_scorer' && (
               <div className="bg-emerald-950 text-white rounded-2xl px-4 py-3.5 flex flex-col gap-3 text-xs">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="font-semibold">
@@ -1219,6 +1232,7 @@ export default function App() {
                 onOpenPoster={(scope) => setPosterModal({ open: true, scope })}
                 onOpenTournamentManager={(view) => setTournamentModal({ open: true, view })}
                 onOpenAdminLogin={openAdminModal}
+                onOpenMotionScorer={handleOpenMotionScorerForMatch}
               />
             )}
 
@@ -1244,6 +1258,7 @@ export default function App() {
                 onDeletePair={handleDeletePair}
                 onUpdateCategoryDrawConfig={handleUpdateCategoryDrawConfig}
                 onOpenPoster={(scope) => setPosterModal({ open: true, scope })}
+                onOpenMotionScorer={handleOpenMotionScorerForMatch}
               />
             )}
 
@@ -1256,6 +1271,17 @@ export default function App() {
                 }
                 onOpenAddAthlete={() => setAthleteFormModal({ open: true, editing: null })}
                 onImportAthletes={handleImportAthletes}
+              />
+            )}
+
+            {activeTab === 'motion_scorer' && (
+              <MotionScoreboardView
+                state={displayedState}
+                isAdmin={effectiveIsAdmin}
+                initialMatchId={motionMatchId}
+                onClearInitialMatch={() => setMotionMatchId(null)}
+                onSaveTournamentScore={handleSaveScore}
+                onOpenAdminLogin={openAdminModal}
               />
             )}
 

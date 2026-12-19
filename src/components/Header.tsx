@@ -1,6 +1,6 @@
-import { Bell, LayoutGrid, Lock, LogOut, ShieldCheck, Trophy, Users } from 'lucide-react';
+import { Activity, Bell, LayoutGrid, Lock, LogOut, ShieldCheck, Trophy, Users } from 'lucide-react';
 
-export type NavTab = 'matches' | 'groups' | 'athletes' | 'notifications';
+export type NavTab = 'matches' | 'groups' | 'athletes' | 'motion_scorer' | 'notifications';
 
 interface HeaderProps {
   activeTab: NavTab;
@@ -15,6 +15,7 @@ const NAV_ITEMS: Array<{ id: NavTab; label: string; mobileLabel: string; icon: t
   { id: 'matches', label: 'Trận đấu', mobileLabel: 'Trận đấu', icon: Trophy },
   { id: 'groups', label: 'Bảng đấu', mobileLabel: 'Bảng đấu', icon: LayoutGrid },
   { id: 'athletes', label: 'Vận động viên', mobileLabel: 'VĐV', icon: Users },
+  { id: 'motion_scorer', label: 'Tính điểm', mobileLabel: 'Tính điểm', icon: Activity },
   { id: 'notifications', label: 'Thông báo', mobileLabel: 'Thông báo', icon: Bell },
 ];
 
@@ -115,7 +116,7 @@ export function Header({
         aria-label="Thanh điều hướng di động"
         className="md:hidden border-t border-slate-100 bg-white/95"
       >
-        <div className="grid grid-cols-4 h-[52px]">
+        <div className="grid grid-cols-5 h-[52px]">
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const active = activeTab === item.id;

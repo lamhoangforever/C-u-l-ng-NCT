@@ -1,4 +1,4 @@
-import { Bell, CalendarClock, Check, Edit3, Loader2, Square, Volume2 } from 'lucide-react';
+import { Activity, Bell, CalendarClock, Check, Edit3, Loader2, Square, Volume2 } from 'lucide-react';
 import type { Match, MatchFormatRule } from '../types';
 import { CATEGORY_LABELS } from '../types';
 import {
@@ -19,6 +19,7 @@ interface MatchCardProps {
   onEditScore?: (match: Match) => void;
   onEditSchedule?: (match: Match) => void;
   onCallCourt?: (match: Match) => void;
+  onOpenMotionScorer?: (match: Match) => void;
   callingCourt?: boolean;
 }
 
@@ -43,6 +44,7 @@ export function MatchCard({
   onEditScore,
   onEditSchedule,
   onCallCourt,
+  onOpenMotionScorer,
   callingCourt,
 }: MatchCardProps) {
   const statusInfo = STATUS_META[match.status];
@@ -295,10 +297,20 @@ export function MatchCard({
         </table>
       </div>
 
-      {/* Admin-only quick actions */}
-      {isAdmin && (
+      {/* Match actions: Motion gesture scoring (always accessible) + Admin controls */}
+      {(isAdmin || onOpenMotionScorer) && (
         <div className="pt-2 border-t border-slate-100 flex items-center justify-end flex-wrap gap-2">
-          {onEditSchedule && (
+          {onOpenMotionScorer && (
+            <button
+              type="button"
+              onClick={() => onOpenMotionScorer(match)}
+              className="min-h-[40px] px-3 py-2 rounded-xl border border-emerald-200 bg-emerald-50/70 hover:bg-emerald-100/80 text-xs font-semibold text-[#0E7C5B] flex items-center gap-1.5 transition-colors whitespace-nowrap"
+            >
+              <Activity className="w-3.5 h-3.5" />
+              <span>Tính điểm cử chỉ</span>
+            </button>
+          )}
+          {isAdmin && onEditSchedule && (
             <button
               type="button"
               onClick={() => onEditSchedule(match)}
@@ -308,7 +320,7 @@ export function MatchCard({
               <span>Ngày & giờ</span>
             </button>
           )}
-          {match.status === 'scheduled' && onCallCourt && (
+          {isAdmin && match.status === 'scheduled' && onCallCourt && (
             <button
               type="button"
               disabled={callingCourt}
@@ -319,7 +331,7 @@ export function MatchCard({
               <span>Gọi sân</span>
             </button>
           )}
-          {onEditScore && (
+          {isAdmin && onEditScore && (
             <button
               type="button"
               onClick={() => onEditScore(match)}
