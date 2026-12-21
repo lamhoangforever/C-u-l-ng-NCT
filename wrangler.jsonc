@@ -1,0 +1,19 @@
+{
+  "name": "c-u-l-ng-nct",
+  "main": "worker/index.ts",
+  "compatibility_date": "2026-12-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "alias": { "iconv-lite": "./worker/iconv-lite-stub.js" },
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*"]
+  },
+  "kv_namespaces": [
+    {
+      "binding": "TOURNAMENT_KV",
+      "id": "261bb0ff659c4c09b17ef1256bf606ff"
+    }
+  ]
+}
