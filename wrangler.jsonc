@@ -1,9 +1,9 @@
 {
   "name": "c-u-l-ng-nct",
-  "main": "worker/index.ts",
+  "main": "index.ts",
   "compatibility_date": "2026-12-01",
   "compatibility_flags": ["nodejs_compat"],
-  "alias": { "iconv-lite": "./worker/iconv-lite-stub.js" },
+  "alias": { "iconv-lite": "./iconv-lite-stub.js" },
   "assets": {
     "directory": "./dist",
     "binding": "ASSETS",

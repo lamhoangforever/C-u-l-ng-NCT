@@ -11,7 +11,7 @@ import {
   type PersistedFile,
   type StoredAdminCredential,
   type StorePersistence,
-} from './server/persistence.ts';
+} from './persistence.ts';
 import type {
   Athlete,
   AudioVoiceName,

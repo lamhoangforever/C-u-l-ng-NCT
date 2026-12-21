@@ -1,6 +1,6 @@
 import serverless from 'serverless-http';
-import { createApiApp } from '../server.ts';
-import { createCloudflareKvPersistence, type CloudflareKvNamespaceLike } from '../server/persistence.ts';
+import { createApiApp } from './server.ts';
+import { createCloudflareKvPersistence, type CloudflareKvNamespaceLike } from './persistence.ts';
 
 interface Env {
   ASSETS: { fetch(request: Request): Promise<Response> };
